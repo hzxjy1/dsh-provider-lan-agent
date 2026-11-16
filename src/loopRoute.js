@@ -135,9 +135,36 @@ export function isLoopContinuation(parked, messages) {
     const message = list[index]
     if (message === null || typeof message !== 'object') continue
     if (message.role === 'system' || message.role === 'developer') continue
+    // Context DSH injects between steps rides in a USER-role message: an
+    // AGENTS.md splice, the runtime environment snapshot, the PTC/tool-registry
+    // notes. None of them is a human turn, and they land AFTER the tool result
+    // the loop just produced — so reading only "is the last message that tool
+    // result" made every such splice look like a new prompt and abandoned the
+    // parked vendor task mid-tool-call (measured 2026-11-16, session 3bea5d25:
+    // step 27 parked a read, the AGENTS.md splice arrived, step 28 started a
+    // SECOND vendor task on the same chat, and both that turn and the next one
+    // died after their first tool). Skip them and keep looking.
+    if (message.role === 'user' && isInjectedContext(message)) continue
     return message.role === 'tool' && wanted.has(String(message.toolCallId ?? ''))
   }
   return false
+}
+
+/**
+ * Whether a user-role message was produced by a context producer, not typed.
+ *
+ * `source.kind` is required by DSH's message type: a human prompt is exactly
+ * `'user'`. Anything else came from another producer, and only the producers
+ * listed here are context that must not break a parked turn.
+ */
+const INJECTED_CONTEXT_KINDS = new Set([
+  'agent-instructions', 'runtime-context', 'working-directory', 'ptc-mode', 'tool-registry',
+])
+
+function isInjectedContext(message) {
+  const source = message.source
+  if (source === null || typeof source !== 'object') return false
+  return typeof source.kind === 'string' && INJECTED_CONTEXT_KINDS.has(source.kind)
 }
 
 /**

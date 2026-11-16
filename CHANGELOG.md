@@ -1,5 +1,47 @@
 # Changelog
 
+## 1.7.1 — 2026-11-16
+
+### Fixed
+
+- **A dead vendor stream is now a diagnosis, not a shrug.** Two turns of one
+  session (2026-11-16, `3bea5d25`) died with "the vendor stream ended before
+  producing any answer or tool call", and the audit line carried that sentence
+  alone — "the service answered an empty body" and "the connection was cut
+  mid-turn" were indistinguishable. The failure now carries the transport
+  evidence (bytes received, objects decoded, the last thing seen), and when
+  nothing at all reached the harness it uses DSH's own `EMPTY_RESPONSE`, which
+  the default `llm-retry` policy replays. A cut stream that had already shown
+  text, reasoning, or a tool call keeps `LAN_AGENT_PROTOCOL`: replaying that
+  would duplicate what the user already saw.
+- **The vendor's in-band refusals are classified instead of swallowed.** A
+  second task on the same chat, or a fourth concurrent task on the account, is
+  answered with HTTP 200, one text block naming the concurrent-task limit, and
+  EOF — no `task_status` (measured 2026-11-16). It used to be read as answer
+  text and then reported as a cut connection; it is now a retryable
+  `RATE_LIMIT` that keeps the vendor's own words. `error` blocks left
+  `IGNORED_BLOCK_TYPES`: their message becomes the turn's failure reason when
+  the stream dies without a terminal status.
+- **Context DSH injects between steps no longer abandons a parked vendor turn.**
+  Reading a file whose directory carries an `AGENTS.md` makes DSH splice an
+  instruction reminder as a USER message AFTER the tool result. `isLoopContinuation`
+  read that as "a new prompt" and dropped the parked turn mid-tool-call, so the
+  vendor kept the old task open and was handed a second one on the same chat
+  (measured: step 27 parked, step 28 opened a second task, and both that turn
+  and the following one died after their first tool). Injected context
+  (`agent-instructions`, `runtime-context`, `working-directory`, `ptc-mode`,
+  `tool-registry`) is now skipped while looking for the message that decides
+  continuation; a real user prompt still wins.
+- **An abandoned call closes its audit pair.** `drop()` answers the vendor with
+  an abort error but wrote no `settled` row, so the audit showed a request whose
+  reply looked lost on the wire — the first wrong turn in the 2026-11-16
+  investigation. It is now recorded as `loop-abandoned` with the reason.
+
+### Tests
+
+- `node --test`: 288/288. The refusal, the error block, the transport evidence,
+  and the injected-context continuation each have a regression test.
+
 ## 1.7.0 — 2026-11-16
 
 ### Security

@@ -94,6 +94,25 @@ test('isLoopContinuation rejects a message appended mid-turn after the tool resu
   ]), false)
 })
 
+test('isLoopContinuation looks past context DSH injects after the tool result', () => {
+  // Measured 2026-11-16 (session 3bea5d25, step 27→28): reading a file whose
+  // directory carries an AGENTS.md makes DSH splice an instruction reminder as a
+  // USER message AFTER the tool result. Read as "the user said something new",
+  // it abandoned the parked vendor task mid-tool-call; the vendor then had two
+  // tasks on one chat and every later turn died after its first tool.
+  const injected = { role: 'user', source: { kind: 'agent-instructions', form: 'instructions' }, content: [{ type: 'text', text: '<system-reminder>\n# 可用资源' }] }
+  assert.equal(isLoopContinuation(parkedWith('call:10'), [
+    { role: 'tool', toolCallId: 'call:10', content: [{ type: 'text', text: 'ok' }] },
+    injected,
+  ]), true)
+  // A real prompt still wins, whatever arrived before it.
+  assert.equal(isLoopContinuation(parkedWith('call:11'), [
+    { role: 'tool', toolCallId: 'call:11', content: [{ type: 'text', text: 'ok' }] },
+    injected,
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] },
+  ]), false)
+})
+
 test('isLoopContinuation looks past trailing system/developer messages', () => {
   assert.equal(isLoopContinuation(parkedWith('call:4'), [
     { role: 'tool', toolCallId: 'call:4', content: [{ type: 'text', text: 'ok' }] },

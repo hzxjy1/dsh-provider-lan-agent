@@ -21,6 +21,14 @@ export const FailureCode = {
   protocol: 'LAN_AGENT_PROTOCOL',
   network: 'LAN_AGENT_NETWORK',
   toolUnavailable: 'LAN_AGENT_TOOL_UNAVAILABLE',
+  /**
+   * The attempt produced nothing durable (DSH's own code, retryable by the
+   * default policy): an empty vendor body is safe to repeat, because no answer
+   * was shown and no tool ran.
+   */
+  emptyResponse: 'EMPTY_RESPONSE',
+  /** The vendor refused the turn for capacity reasons (DSH's retryable RATE_LIMIT). */
+  rateLimited: 'RATE_LIMIT',
 }
 
 /** Vendor application codes that mean the JWT is gone and a re-login may help. */

@@ -75,8 +75,28 @@ export function createJsonStreamParser() {
 
 /** Block types the vendor emits that DSH has no place for. Logged once each. */
 const IGNORED_BLOCK_TYPES = new Set([
-  'todo_list_snapshot', 'command_result', 'html_artifact', 'queue', 'subagent', 'error',
+  'todo_list_snapshot', 'command_result', 'html_artifact', 'queue', 'subagent',
 ])
+
+/**
+ * The vendor's refusals, which arrive as an ordinary TEXT block instead of an
+ * error code (measured 2026-11-16): a second task on the same chat, or a fourth
+ * concurrent task on the account, is answered with HTTP 200, one text block
+ * ("并行任务数已满（最多同时 3 个），请等其他任务结束后再提交任务。") and then EOF —
+ * no `task_status`, no tool call. Treated as answer text, that refusal became
+ * "the stream ended without a terminal status" and hid its own cause.
+ */
+const VENDOR_REFUSAL = /并行任务数已满|最多同时\s*\d+\s*个任务|上一个任务仍(?:在|未)/
+
+/** The human-readable text of an `error` block, whatever field the vendor used. */
+function errorBlockMessage(block) {
+  const candidates = [block.content, block.message, block.text, block.data?.message, block.data?.content]
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate.trim()
+  }
+  const code = block.code ?? block.data?.code
+  return code === undefined ? '' : `vendor error ${String(code)}`
+}
 
 /**
  * The vendor's server narrates its tool turns in plain text blocks
@@ -99,6 +119,9 @@ const isToolNarration = (text) => TOOL_NARRATION.test(text.trim())
  * handing DSH a `tool-call` would start a second, competing tool loop.
  *
  * @param {object} [options]
+ * @param {() => number} [options.bytesRead] transport bytes consumed so far;
+ *   read once when a stream dies, so the failure message says how much of the
+ *   body actually arrived (zero bytes is a different bug from a cut mid-turn).
  * @param {(block: object) => void} [options.onToolUse] called for each distinct
  *   `tool_use` block, in arrival order.
  * @param {(data: object) => void} [options.onTokenUsage] raw `token_usage` data,
@@ -114,7 +137,7 @@ const isToolNarration = (text) => TOOL_NARRATION.test(text.trim())
  *   whether a tool call happened. Never allowed to throw into the stream.
  * @param {{warn?: Function, debug?: Function}} [options.logger]
  */
-export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerminal, logger } = {}) {
+export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerminal, logger, bytesRead } = {}) {
   /** @type {Map<string, {index: number, text: string, closed: boolean}>} */
   const texts = new Map()
   /** @type {Map<string, {index: number, text: string, closed: boolean}>} */
@@ -134,6 +157,24 @@ export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerm
   let sawAnswerText = false
   /** Answer text arrived since the last tool call (the step's own final answer). */
   let sawAnswerTextSinceTool = false
+  /** Objects this mapper has decoded; evidence for a stream that dies empty. */
+  let objectsSeen = 0
+  /**
+   * Did anything reach DSH? Only a stream that produced NO chunk at all is
+   * "nothing durable" (DSH's EMPTY_RESPONSE): a turn that already streamed
+   * reasoning or text must not be replayed, so those keep the protocol error.
+   */
+  let streamedContent = false
+  /** The last thing decoded (block type or task status), for the same evidence. */
+  let lastSeen = ''
+  /**
+   * The vendor's own complaint from an `error` block. It used to be swallowed
+   * by IGNORED_BLOCK_TYPES, so a turn the vendor refused reported "nothing
+   * happened" and the reason was thrown away.
+   */
+  let vendorNotice = ''
+  /** The vendor refused this task outright (see VENDOR_REFUSAL). */
+  let vendorRefusal = ''
 
   const ensureText = (key, chunks) => {
     let state = texts.get(key)
@@ -202,11 +243,36 @@ export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerm
     }
   }
 
-  /** A protocol-error finish, with the same message kept for the audit trail. */
-  const errorFinish = (message) => ({
-    reason: { kind: 'error', failure: new LanAgentError(message, { code: FailureCode.protocol }).toFailure() },
+  /**
+   * A protocol-error finish, with the same message kept for the audit trail.
+   *
+   * `code` and `retryable` exist for the vendor's refusals: they are not protocol
+   * breakage, they are "come back when the queue drains", and a caller that
+   * cannot tell the two apart retries the wrong things (or none at all).
+   */
+  const errorFinish = (message, { code = FailureCode.protocol, retryable = false } = {}) => ({
+    reason: { kind: 'error', failure: new LanAgentError(message, { code, retryable }).toFailure() },
     message,
   })
+
+  /**
+   * What actually arrived, for a failure that has to explain itself.
+   *
+   * "The stream ended" alone cannot be acted on: zero bytes is an empty answer
+   * from the service, a few hundred bytes with only `task_status` is a turn that
+   * never started, and a long body is a cut mid-generation. The count is cheap
+   * to carry and turns the next occurrence into a diagnosis.
+   */
+  const streamEvidence = () => {
+    let bytes
+    try {
+      bytes = bytesRead?.()
+    } catch {
+      bytes = undefined
+    }
+    const size = Number.isFinite(bytes) ? `${Math.round(bytes)} byte(s), ` : ''
+    return `[${size}${objectsSeen} object(s)${lastSeen.length > 0 ? `, last ${lastSeen}` : ''}]`
+  }
 
   /**
    * How a turn the vendor DECLARED COMPLETE should end.
@@ -240,14 +306,20 @@ export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerm
       if (!verdict.ok) {
         throw new LanAgentError(verdict.message, { code: verdict.failureCode, retryable: verdict.retryable === true })
       }
+      objectsSeen += 1
       const data = obj?.data
       if (data === null || typeof data !== 'object') return chunks
 
       const block = Array.isArray(data.block) ? data.block[0] : undefined
       if (block !== undefined && block !== null) {
+        lastSeen = `block "${String(block.type ?? '')}"`
         if (block.type === 'text') {
           const key = typeof block.id === 'string' && block.id.length > 0 ? block.id : 'text-0'
           const content = typeof block.content === 'string' ? block.content : ''
+          // The vendor's own refusal: keep it visible (it explains the turn) but
+          // remember it, so a stream that dies right after is reported as the
+          // refusal it is instead of "the connection was cut".
+          if (content.trim().length > 0 && VENDOR_REFUSAL.test(content.trim())) vendorRefusal = content.trim()
           // A pure narration block is dropped whole (never opened, never
           // closed); a mixed block keeps its text and its progress line
           // verbatim — trimming inside a real answer would corrupt it.
@@ -306,6 +378,16 @@ export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerm
             toolUseIds.add(id)
             onToolUse?.(block)
           }
+        } else if (block.type === 'error') {
+          // The vendor's in-band failure report. Surfacing it as a thrown error
+          // would fail a turn its agent can still recover from, so it is only
+          // remembered: it becomes the failure reason if the stream then dies
+          // without a terminal status (the shape a refused task has).
+          const message = errorBlockMessage(block)
+          if (message.length > 0) {
+            vendorNotice = message
+            logger?.debug?.(`lanagent: the vendor reported an error inside the stream: ${message}`)
+          }
         } else if (block.type === 'system_info') {
           if (block.event === 'token_usage' && block.data !== null && typeof block.data === 'object') {
             const used = Number(block.data.used_tokens)
@@ -339,6 +421,7 @@ export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerm
       if (data.finish_reason === 'tool_calls') sawToolCalls = true
 
       if (typeof data.task_status === 'string') {
+        lastSeen = `task_status "${data.task_status}"`
         if (data.task_status === 'completed') {
           closeReasonings(chunks)
           closeTexts(chunks)
@@ -360,6 +443,7 @@ export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerm
           terminal = true
         }
       }
+      if (chunks.length > 0) streamedContent = true
       return chunks
     },
 
@@ -393,12 +477,37 @@ export function createStreamMapper({ onToolUse, onTokenUsage, localUsage, onTerm
         chunks.push({ type: 'finish', reason })
         reportTerminal(reason, reason.kind === 'error' ? reason.failure?.message : undefined)
       } else {
-        const message = sawToolCalls && !sawAnswerText
-          ? 'lanagent: the vendor stream ended while a tool call was still pending'
-          : !sawAnswerText && !sawToolCalls
-            ? 'lanagent: the vendor stream ended before producing any answer or tool call'
+        let finish
+        if (vendorRefusal.length > 0) {
+          // The vendor said no: the task never started. Its own words, not a
+          // cut, and worth retrying once the other tasks on the chat finish.
+          finish = errorFinish(
+            `lanagent: the vendor refused the turn: ${vendorRefusal} ${streamEvidence()}`,
+            { code: FailureCode.rateLimited, retryable: true },
+          )
+        } else if (vendorNotice.length > 0 && !sawAnswerText) {
+          // The vendor reported a failure and then closed the body without a
+          // terminal status. Its message is the only useful explanation there is.
+          finish = errorFinish(
+            `lanagent: the vendor ended the turn with an error: ${vendorNotice} ${streamEvidence()}`,
+          )
+        } else if (!streamedContent && !sawToolCalls) {
+          // Nothing durable arrived: no answer text, no tool call, no terminal
+          // status. DSH's EMPTY_RESPONSE is exactly this shape and is retryable
+          // by the default policy — which is what makes a transient vendor
+          // hiccup recover instead of killing the turn (measured 2026-11-16:
+          // two turns of session 3bea5d25 died this way; a retry would have
+          // replayed them safely, since no tool had run and nothing was shown).
+          finish = errorFinish(
+            `lanagent: the vendor stream ended before producing any answer or tool call ${streamEvidence()}`,
+            { code: FailureCode.emptyResponse, retryable: true },
+          )
+        } else {
+          const message = sawToolCalls && !sawAnswerText
+            ? 'lanagent: the vendor stream ended while a tool call was still pending'
             : 'lanagent: the vendor stream ended without a terminal task status (the connection was cut)'
-        const finish = errorFinish(message)
+          finish = errorFinish(`${message} ${streamEvidence()}`)
+        }
         chunks.push({ type: 'finish', reason: finish.reason })
         reportTerminal(finish.reason, finish.message)
       }

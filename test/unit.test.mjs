@@ -389,6 +389,53 @@ test('mapper: vendor application codes map onto DSH failure codes', () => {
   })
 })
 
+test('mapper: the vendor\'s stale-chat refusal is not mistaken for an answer', () => {
+  // Measured 2026-11-16: while another task is in flight on the same chat, the
+  // service answers 200 with ONE text block and closes the body — no
+  // `task_status`, no tool call. As answer text it read like a turn that merely
+  // lost its terminal status, and the retry-worthy cause stayed invisible.
+  const refusal = '并行任务数已满（最多同时 3 个），请等其他任务结束后再提交任务。'
+  const mapper = createStreamMapper()
+  mapper.mapObject(textObject('r', refusal))
+  const chunks = mapper.end()
+  const finish = chunks.at(-1)
+  assert.equal(finish.reason.kind, 'error')
+  // DSH's retry policy treats RATE_LIMIT as transient: the refusal clears when
+  // the other tasks on the chat finish, so the turn is replayed, not failed.
+  assert.equal(finish.reason.failure.code, FailureCode.rateLimited)
+  assert.match(finish.reason.failure.message, /refused the turn/)
+  assert.match(finish.reason.failure.message, /最多同时 3 个/)
+})
+
+test('mapper: an error block becomes the failure reason when the stream then dies', () => {
+  // `error` blocks used to be in IGNORED_BLOCK_TYPES, so a turn the vendor
+  // refused reported "the stream ended" and threw its own explanation away.
+  const mapper = createStreamMapper()
+  mapper.mapObject({ code: '0', data: { block: [{ type: 'error', content: '模型调用失败：上游超时' }] } })
+  const chunks = mapper.end()
+  const finish = chunks.at(-1)
+  assert.equal(finish.reason.kind, 'error')
+  assert.equal(finish.reason.failure.code, FailureCode.protocol)
+  assert.match(finish.reason.failure.message, /上游超时/)
+})
+
+test('mapper: a cut stream reports how much of the body arrived', () => {
+  let bytes = 0
+  const mapper = createStreamMapper({ bytesRead: () => bytes })
+  const chunks = mapper.end()
+  const finish = chunks.at(-1)
+  assert.equal(finish.reason.kind, 'error')
+  // Nothing durable arrived, so DSH may replay the step (EMPTY_RESPONSE).
+  assert.equal(finish.reason.failure.code, FailureCode.emptyResponse)
+  assert.match(finish.reason.failure.message, /0 object\(s\)/, 'an empty body must say so')
+  assert.match(finish.reason.failure.message, /0 byte\(s\)/)
+
+  const partial = createStreamMapper({ bytesRead: () => 412 })
+  partial.mapObject({ code: '0', data: { task_status: 'running' } })
+  const cut = partial.end().at(-1)
+  assert.match(cut.reason.failure.message, /412 byte\(s\), 1 object\(s\), last task_status "running"/)
+})
+
 test('mapper: end() closes blocks exactly once, and a cut body is an error', () => {
   const mapper = createStreamMapper()
   mapper.mapObject(textObject('a', 'hi'))

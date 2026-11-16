@@ -392,6 +392,7 @@ class LanAgentAdapter {
     }, this.requestTimeoutMs)
     timeout.unref?.()
     const onAbort = () => {
+      this.#auditAbandoned(routeKey, 'turn aborted while the vendor waited for a tool result')
       controller.abort(options.signal?.reason)
       // A stop must also retire a parked turn right away: the vendor's own task
       // would otherwise keep waiting for a tool result nobody will send, and
@@ -434,6 +435,7 @@ class LanAgentAdapter {
       // vendor finish a whole turn nobody will read.
       if (parked !== undefined) {
         this.logger?.warn?.('lanagent: a new turn arrived while a loop-routed call was still parked; abandoning it')
+        this.#auditAbandoned(routeKey, 'a new step arrived before this call resumed; the vendor was answered with an abort error')
         this.loopRoute.drop(routeKey)
       }
 
@@ -812,6 +814,38 @@ class LanAgentAdapter {
   }
 
   /**
+   * Close the audit trail for calls whose answer will never be sent.
+   *
+   * `drop()` answers the vendor with an abort error but writes nothing, so an
+   * abandoned call left a `request` row with no `settled` partner — which reads
+   * exactly like a reply that was lost on the wire (that is how the 2026-11-16
+   * investigation first went wrong). The reason is recorded instead.
+   *
+   * @param {string} routeKey
+   * @param {string} reason one line, shown in the audit detail.
+   */
+  #auditAbandoned(routeKey, reason) {
+    if (this.audit === undefined) return
+    const parked = this.loopRoute?.peek(routeKey)
+    if (parked === undefined) return
+    for (const call of parked.calls ?? []) {
+      try {
+        this.audit({
+          name: call.vendorTool,
+          args: call.plan?.mappedArguments ?? call.plan?.calls?.[0]?.arguments,
+          ok: false,
+          route: 'loop-abandoned',
+          requestId: call.plan?.requestId,
+          event: 'settled',
+          detail: reason,
+        })
+      } catch {
+        // A diagnostic must never break the abort path it describes.
+      }
+    }
+  }
+
+  /**
    * One audit line per finished vendor turn.
    *
    * The audit file used to carry only tool requests, so a turn that ended
@@ -880,8 +914,12 @@ class LanAgentAdapter {
         })
       }
       const parser = createJsonStreamParser()
+      // Bytes actually received, so a stream that dies can say whether it was
+      // empty or cut (see `streamEvidence` in stream.js).
+      let bytesRead = 0
       const mapper = createStreamMapper({
         logger,
+        bytesRead: () => bytesRead,
         onToolUse: (block) => onToolUse?.(block),
         localUsage,
         onTerminal,
@@ -893,6 +931,7 @@ class LanAgentAdapter {
         for (;;) {
           const { done, value } = await reader.read()
           if (done) break
+          bytesRead += value.byteLength
           for (const object of parser(decoder.decode(value, { stream: true }))) {
             for (const chunk of mapper.mapObject(object)) yield chunk
           }
