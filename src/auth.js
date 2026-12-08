@@ -232,6 +232,22 @@ export class LanAgentAuth {
   }
 
   /**
+   * The account name behind the credential reference.
+   *
+   * The vendor's `model_groups` endpoint tailors its answer to the caller's
+   * identity: without an `X-Uid` header it reports only the account's DEFAULT
+   * group, and with it the account's full grant (measured 2026-12-08 against
+   * the live service: 1 row without the header, 5 with it, same JWT). So the
+   * catalog has to send the same account name the login uses, otherwise the
+   * model picker advertises a fraction of what the account can actually call.
+   *
+   * @returns {Promise<string>}
+   */
+  async account() {
+    return await this.#resolveAccount()
+  }
+
+  /**
    * Return a usable JWT, logging in when needed.
    *
    * @param {AbortSignal} [signal]
