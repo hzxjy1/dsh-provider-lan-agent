@@ -1005,6 +1005,93 @@ test('auth: a rotated credential reaches the next login without a restart', asyn
   }
 })
 
+test('auth: the account behind the credential reference is exposed for X-Uid', async () => {
+  const auth = new LanAgentAuth({
+    baseURL: 'https://example.invalid',
+    credentials: () => storeOf({ LAN_AGENT_USER: 'uid02472', LAN_AGENT_PASSWORD: 'pw' }),
+    env: {},
+  })
+  assert.equal(await auth.account(), 'uid02472')
+  // A deployment that keeps the account in plain config still answers: the
+  // header must never be silently dropped because the reference is absent.
+  const fallback = new LanAgentAuth({
+    baseURL: 'https://example.invalid',
+    user: 'plain-account',
+    credentials: () => storeOf({}),
+    env: {},
+  })
+  assert.equal(await fallback.account(), 'plain-account')
+})
+
+test('adapter: the task-agent request carries the account as X-Uid', async () => {
+  // Measured 2026-12-08 against the live service: `model_groups` reports the
+  // account's default group alone unless the request carries `X-Uid`, the same
+  // header the vendor's Web client sends on every call.
+  const payload = JSON.stringify({
+    code: '0',
+    data: { block: [{ id: 'a', type: 'text', content: 'ok' }], task_status: 'completed' },
+  })
+  const response = {
+    ok: true,
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(payload))
+        controller.close()
+      },
+    }),
+  }
+  const originalFetch = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), headers: init?.headers ?? {}, body: init?.body })
+    return response
+  }
+  try {
+    const adapter = new LanAgentAdapter({
+      route: 'lanagent',
+      baseURL: 'http://lanagent.test',
+      user: '',
+      auth: { token: async () => 'jwt', account: async () => 'uid02472' },
+      catalog: { list: async () => [], resolve: async () => ({ contextWindow: 204800, maxTokens: 16384 }) },
+      logger: {},
+      systemPromptMode: 'none',
+      thinkMode: 'off',
+      purposePolicy: 'light',
+      toolChannel: 'disabled',
+      toolTimeoutMs: 1000,
+      requestTimeoutMs: 5000,
+      collectSkills: async () => [],
+      collectToolbox: async () => ({}),
+      createToolHandler: () => () => undefined,
+      loopRoute: undefined,
+      loopMode: 'loop',
+      loopCallStyle: 'auto',
+      loopBudgetMs: 1000,
+      toolboxName: 'dsh_toolbox',
+      audit: () => undefined,
+      resolveCwd: () => '/tmp',
+      resolveTool: () => undefined,
+      availableTools: [],
+      measurePressure: undefined,
+    })
+    for await (const _ of adapter.stream({
+      provider: 'lanagent',
+      model: 'glm-5.3',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      sessionId: 'session-xuid',
+      tools: [],
+    })) { /* drain */ }
+    const post = seen.find((entry) => entry.url.endsWith('/chatbot/v3/task-agent'))
+    assert.ok(post !== undefined, 'the turn must reach task-agent')
+    assert.equal(post.headers['X-Uid'], 'uid02472')
+    // The body `user` is what the pump forwards as `X-Uid`, and the plain-config
+    // fallback is empty here: the resolved account must win.
+    assert.equal(JSON.parse(post.body).user, 'uid02472')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
 test('auth: an unreachable service and an empty reference read differently', async () => {
   const unreachable = new LanAgentAuth({ baseURL: 'https://example.invalid', credentials: () => undefined, env: {} })
   await assert.rejects(unreachable.token(), (error) => {

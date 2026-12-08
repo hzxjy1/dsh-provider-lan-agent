@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **The model picker no longer advertises a fraction of the account's grant.**
+  `GET /chatbot/v3/model_groups` tailors its answer to the caller's identity:
+  with a valid JWT but no `X-Uid` header it returns only the account's default
+  group, and with the header the account's whole grant. Measured 2026-12-08
+  against the live service with one JWT: without the header one row (`glm-5.3`),
+  with `X-Uid: <account>` five rows (`glm-5.3`, `glm-5.3-flash`,
+  `deepseek-v4.1-flash`, `qwen-3.8-flash`, `qwen-3.7-flash`) — the same five the
+  vendor's Web client lists for that account. Both the vendor's own origin and
+  its `aiplus` origin answer identically, so this is the API's contract and not
+  a deployment quirk. `Authorization` proves the caller logged in but does not
+  decide the grant, so a third-party client that omits `X-Uid` silently shows a
+  single model and can therefore only ever call the default one.
+
+  `LanAgentAuth.account()` exposes the account the login already resolves, the
+  catalog fetch sends it as `X-Uid`, and `task-agent` sends it too — its body
+  `user` now carries the resolved account rather than the optional plain-config
+  fallback, which is empty when the account lives behind a credential reference
+  (the documented deployment). The header is omitted when no account resolves,
+  so a deployment without one keeps the previous request shape.
+
+### Tests
+
+- Two cases: `auth.account()` resolves through the credential reference and
+  through the plain-config fallback, and a streamed turn's `task-agent` request
+  carries `X-Uid` plus the resolved `user` in its body. `node --test`: 305.
+
 ## 1.7.4 — 2026-12-01
 
 ### Fixed

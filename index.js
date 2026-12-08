@@ -528,7 +528,11 @@ class LanAgentAdapter {
             channel = await this.#openChannel(sessionId, token, controller.signal, () => { toolExecuted += 1 }, sessionKey, routeKey, purpose)
           }
           const body = buildTaskAgentBody({
-            token, user: this.user, model: options.model, chatId, sessionId, conversation, rules, skills, think, mcpServers,
+            // The account the login uses, not the optional plain-config
+            // fallback: the vendor keys its model-group grant off `X-Uid`
+            // (sent from `body.user`), and an empty value would silently fall
+            // back to the default group only.
+            token, user: await this.#accountName(), model: options.model, chatId, sessionId, conversation, rules, skills, think, mcpServers,
           })
           this.logger?.debug?.(`lanagent: POST task-agent route=${this.route} model=${options.model} chat=${chatId} session=${sessionId} purpose=${purpose ?? 'chat'}`)
 
@@ -934,6 +938,25 @@ class LanAgentAdapter {
     }
   }
 
+  /**
+   * The account name the vendor keys its model-group grant off.
+   *
+   * `X-Uid` decides which grant `model_groups` reports, so the value has to be
+   * the account the login resolves — not the optional plain-config `user`,
+   * which is empty when the account lives behind a credential reference. The
+   * `account` probe is guarded because the adapter is constructed with a bare
+   * `{ token }` auth in several tests and in embedded use.
+   *
+   * @returns {Promise<string>}
+   */
+  async #accountName() {
+    if (typeof this.auth.account === 'function') {
+      const account = await this.auth.account()
+      if (typeof account === 'string' && account.length > 0) return account
+    }
+    return this.user
+  }
+
   /** Turn one HTTP attempt into a resumable generator of DSH chunks. */
   #createPump({ body, controller, onToolUse, localUsage, onTerminal }, holder) {
     const logger = this.logger
@@ -943,9 +966,15 @@ class LanAgentAdapter {
           code: FailureCode.badRequest,
         })
       }
+      // `X-Uid` carries the caller identity the vendor resolves the model
+      // group against, exactly as the Web client sends it on every request.
+      // It is omitted when no account resolved, so a deployment that never
+      // configured one keeps the previous request shape.
+      const headers = { 'Content-Type': 'application/json', Authorization: body.token }
+      if (typeof body.user === 'string' && body.user.length > 0) headers['X-Uid'] = body.user
       const response = await fetch(`${this.baseURL}/chatbot/v3/task-agent`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: body.token },
+        headers,
         body: JSON.stringify(body),
         signal: controller.signal,
       })
@@ -1269,7 +1298,17 @@ export function apply(ctx, config) {
     logger,
     fetchImpl: async (url, init = {}) => {
       const token = await auth.token(init.signal)
-      return await fetch(url, { ...init, headers: { ...(init.headers ?? {}), Authorization: token } })
+      // `X-Uid` decides WHICH grant the vendor reports: without it this
+      // endpoint answers with the account's default group alone (measured
+      // 2026-12-08 against the live service: one row, `glm-5.3`), with the
+      // account's whole grant (five rows). The Web client sends the same header
+      // on every call, so a client that omits it silently advertises a fraction
+      // of what the account can call. Guarded because `auth` is a bare
+      // `{ token }` stub in some tests and embedded uses.
+      const account = typeof auth.account === 'function' ? await auth.account() : ''
+      const headers = { ...(init.headers ?? {}), Authorization: token }
+      if (typeof account === 'string' && account.length > 0) headers['X-Uid'] = account
+      return await fetch(url, { ...init, headers })
     },
   })
 
