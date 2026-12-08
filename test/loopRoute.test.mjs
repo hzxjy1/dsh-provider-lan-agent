@@ -113,6 +113,33 @@ test('isLoopContinuation looks past context DSH injects after the tool result', 
   ]), false)
 })
 
+test('isLoopContinuation looks past a time-context snapshot spliced before the step', () => {
+  // Measured 2026-11-20 (session 9b938663, step 3→4): the request clock splices a
+  // time-context snapshot as a USER message AFTER the tool result. It was absent
+  // from the kind list, so the parked write was answered with an abort error and
+  // the write never happened — the model then reported "写入没有生效".
+  const clock = {
+    role: 'user',
+    source: { kind: 'time-context', form: 'snapshot', sections: [{ name: 'time-context', text: 'Time sampled while preparing turn 8, step 4: …' }] },
+    content: [{ type: 'text', text: 'Time sampled while preparing turn 8, step 4: …' }],
+  }
+  assert.equal(isLoopContinuation(parkedWith('call:12'), [
+    { role: 'tool', toolCallId: 'call:12', content: [{ type: 'text', text: 'ok' }] },
+    clock,
+  ]), true)
+  // The form decides even for a kind nobody enumerated yet.
+  assert.equal(isLoopContinuation(parkedWith('call:13'), [
+    { role: 'tool', toolCallId: 'call:13', content: [{ type: 'text', text: 'ok' }] },
+    { role: 'user', source: { kind: 'some-new-producer', form: 'catalog' }, content: [{ type: 'text', text: 'tools' }] },
+  ]), true)
+  // A human prompt after the snapshot still wins.
+  assert.equal(isLoopContinuation(parkedWith('call:14'), [
+    { role: 'tool', toolCallId: 'call:14', content: [{ type: 'text', text: 'ok' }] },
+    clock,
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '继续' }] },
+  ]), false)
+})
+
 test('isLoopContinuation looks past trailing system/developer messages', () => {
   assert.equal(isLoopContinuation(parkedWith('call:4'), [
     { role: 'tool', toolCallId: 'call:4', content: [{ type: 'text', text: 'ok' }] },

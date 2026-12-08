@@ -154,16 +154,29 @@ export function isLoopContinuation(parked, messages) {
  * Whether a user-role message was produced by a context producer, not typed.
  *
  * `source.kind` is required by DSH's message type: a human prompt is exactly
- * `'user'`. Anything else came from another producer, and only the producers
- * listed here are context that must not break a parked turn.
+ * `'user'`. Anything else came from another producer.
+ *
+ * Two axes decide it, because the kind list alone keeps losing producers. DSH
+ * also declares a semantic `form`: `instructions`, `catalog` and `snapshot` are
+ * session *state* republished between steps, so they can never be a human turn.
+ * Keying on the form covers a producer the day it ships, with no list to update —
+ * measured 2026-11-20 (session 9b938663, step 3→4): the request clock splices
+ * `time-context` (form `snapshot`) after the tool result, it was not in the kind
+ * list, and the parked `write` was answered with an abort error — the file
+ * write was silently lost. The kind list stays as the fallback for producers
+ * that declare no form.
  */
 const INJECTED_CONTEXT_KINDS = new Set([
-  'agent-instructions', 'runtime-context', 'working-directory', 'ptc-mode', 'tool-registry',
+  'agent-instructions', 'runtime-context', 'working-directory', 'ptc-mode', 'tool-registry', 'time-context',
 ])
+
+/** DSH context forms that describe state, never a human utterance. */
+const INJECTED_CONTEXT_FORMS = new Set(['instructions', 'catalog', 'snapshot'])
 
 function isInjectedContext(message) {
   const source = message.source
   if (source === null || typeof source !== 'object') return false
+  if (typeof source.form === 'string' && INJECTED_CONTEXT_FORMS.has(source.form)) return true
   return typeof source.kind === 'string' && INJECTED_CONTEXT_KINDS.has(source.kind)
 }
 

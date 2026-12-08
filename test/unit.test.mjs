@@ -18,7 +18,19 @@ import assert from 'node:assert/strict'
 
 import { createJsonStreamParser, createStreamMapper } from '../src/stream.js'
 import { LanAgentError, FailureCode, classifyVendorCode, isVendorTaskBusy } from '../src/errors.js'
-import { buildRules, buildTaskAgentBody, projectConversation, renderContent } from '../src/request.js'
+import {
+  HANDOFF_CLOSING,
+  HANDOFF_PREFIX,
+  REANCHOR_PREFIX,
+  applyContextHandoff,
+  buildRules,
+  buildTaskAgentBody,
+  lastHumanPrompt,
+  planContextHandoff,
+  projectConversation,
+  renderContent,
+  renderContextHandoff,
+} from '../src/request.js'
 import { LanAgentAuth, configValue } from '../src/auth.js'
 import { LanAgentCatalog, FALLBACK_GROUP_IDS } from '../src/catalog.js'
 import { createRefusingHandler } from '../src/ws.js'
@@ -532,7 +544,7 @@ test('projection: merges by role, folds system into rules, tool results become u
     { role: 'user', content: [{ type: 'text', text: '还在吗' }] },
     { role: 'assistant', content: [{ type: 'text', text: '在' }] },
     { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'file contents' }] },
-  ])
+  ], { reanchor: false }) // tail = tool result; re-anchoring has its own tests below
   assert.deepEqual(systemParts, ['SYS'])
   assert.deepEqual(conversation.map((m) => m.role), ['user', 'assistant', 'user'])
   assert.equal(conversation[0].content, '你好\n\n还在吗')
@@ -565,6 +577,81 @@ test('projection: consecutive user messages still merge once the tool-result str
   assert.equal(conversation[1].content, 'a\n\nb')
 })
 
+test('projection: a tool-result tail re-anchors the human prompt so the vendor reads it as the task', () => {
+  // 2026-11-30, session 4a133513: DSH retried a step whose resumed vendor stream
+  // died after `system_info` alone. The retry POST ended on the tool result, the
+  // vendor read that block as its task, and the user's question — asked three
+  // times — never reached it: every answer described the tool output instead.
+  const prompt = '压缩包里有原始数据文件夹为什么需要重新修复？'
+  const { conversation, reanchored } = projectConversation([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] },
+    { role: 'assistant', content: [{ type: 'tool-call', id: 'c1', name: 'run_code', arguments: '{}' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: '17 entries' }] },
+  ])
+  assert.equal(reanchored, prompt)
+  assert.deepEqual(conversation.map((m) => m.role), ['user', 'assistant', 'user', 'user'])
+  assert.match(conversation[2].content, /\[工具结果 c1\]/)
+  assert.ok(conversation[3].content.startsWith(REANCHOR_PREFIX))
+  assert.ok(conversation[3].content.includes(prompt))
+})
+
+test('projection: a fresh human turn at the tail is not re-anchored', () => {
+  const { conversation, reanchored } = projectConversation([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '旧问题' }] },
+    { role: 'assistant', content: [{ type: 'text', text: '答' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '新问题' }] },
+  ])
+  assert.equal(reanchored, undefined)
+  assert.deepEqual(conversation.map((m) => m.role), ['user', 'assistant', 'user', 'user'])
+  assert.equal(conversation.at(-1).content, '新问题')
+})
+
+test('projection: injected context is never replayed as the human prompt', () => {
+  // The clock snapshot is user-role state, not a human turn. A tool-result tail
+  // behind it must stay a tool result — re-anchoring a timestamp would answer the
+  // clock instead of the request.
+  const { conversation, reanchored } = projectConversation([
+    { role: 'user', source: { kind: 'time-context', form: 'snapshot' }, content: [{ type: 'text', text: '时间采样…' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }] },
+  ])
+  assert.equal(reanchored, undefined)
+  assert.equal(conversation.length, 1)
+  assert.doesNotMatch(conversation[0].content, new RegExp(REANCHOR_PREFIX))
+})
+
+test('projection: reanchor:false keeps an auxiliary directive as the last user entry', () => {
+  // A compaction call ends with its own injected directive; echoing the earlier
+  // conversation would put the summary instruction out of last position.
+  const { conversation, reanchored } = projectConversation([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '问题' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }] },
+    { role: 'user', content: [{ type: 'text', text: 'CONDENSE THE ABOVE' }] },
+  ], { reanchor: false })
+  assert.equal(reanchored, undefined)
+  assert.equal(conversation.at(-1).content, 'CONDENSE THE ABOVE')
+})
+
+test('projection: a huge prompt is echoed truncated, not repeated verbatim', () => {
+  const prompt = 'x'.repeat(9000)
+  const { reanchored, conversation } = projectConversation([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: prompt }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }] },
+  ])
+  assert.equal(reanchored, prompt)
+  assert.match(conversation.at(-1).content, /截断 1000 字符/)
+})
+
+test('lastHumanPrompt: skips injected producers and returns the latest human text', () => {
+  assert.equal(lastHumanPrompt([
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '一' }] },
+    { role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: 'AGENTS.md' }] },
+    { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '二' }] },
+    { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }] },
+  ]), '二')
+  assert.equal(lastHumanPrompt([{ role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r' }] }]), undefined)
+})
+
 test('projection: reasoning is dropped, images and files become explicit placeholders', () => {
   const rendered = renderContent([
     { type: 'reasoning', text: 'secret thinking' },
@@ -576,6 +663,128 @@ test('projection: reasoning is dropped, images and files become explicit placeho
   assert.match(rendered, /图片已省略/)
   assert.match(rendered, /b\.pdf/)
   assert.match(rendered, /正文/)
+})
+
+/* ── context handoff ───────────────────────────────────────────────────── */
+
+/** A DSH model-switch notice, as the agent appends it to the switching step. */
+const switchNotice = (summary) => ({
+  role: 'user',
+  source: { kind: 'model-selection', form: 'notice', summary },
+  content: [{ type: 'text', text: '[model changed: ' + summary + ']' }],
+})
+
+/** A human turn: role user plus the source DSH stamps on real input. */
+const humanTurn = (text) => ({ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] })
+
+const assistantTurn = (text) => ({ role: 'assistant', content: [{ type: 'text', text }] })
+
+test('handoff: a provider switch folds the earlier turns into the task', () => {
+  // Measured 2026-12-01: the vendor ignores the replayed messages and keeps only
+  // its own state per chat id, so a session switched onto this route answered as
+  // if it had never seen the image and the answer produced under deepseek-official.
+  const prompt = '修复问题，下载文件备份到 D:\\workwork\\JLR\\SW009_ASPICE'
+  const messages = [
+    humanTurn('读图，将属于徐峻宇的列输出'),
+    assistantTurn('| No. | Module | 34 | 徐峻宇 |'),
+    humanTurn(prompt),
+    switchNotice('deepseek-official/deepseek-flash → lanagent/deepseek-v4.1-flash'),
+  ]
+  const handoff = planContextHandoff(messages, { provider: 'lanagent' })
+  assert.equal(handoff.from, 'deepseek-official')
+  assert.equal(handoff.omitted, 0)
+  assert.deepEqual(handoff.entries.map((entry) => entry.role), ['user', 'assistant'])
+  assert.match(handoff.entries[0].text, /徐峻宇/)
+
+  const { conversation } = projectConversation(messages, { reanchor: false })
+  applyContextHandoff(conversation, handoff)
+  const task = conversation.at(-1)
+  assert.equal(task.role, 'user')
+  assert.ok(task.content.startsWith(HANDOFF_PREFIX))
+  assert.ok(task.content.includes('徐峻宇'), 'the earlier answer is part of the task now')
+  assert.ok(task.content.endsWith(HANDOFF_CLOSING + '\n\n' + prompt), 'the real request stays the tail of the task')
+  assert.doesNotMatch(task.content, /\[model changed:/, 'the DSH notice is not replayed as user text')
+})
+
+test('handoff: a later human turn finds the notice in history, so nothing is re-injected', () => {
+  const messages = [
+    humanTurn('前一个问题'), assistantTurn('答'),
+    humanTurn('切过来的第一个问题'),
+    switchNotice('deepseek-official/deepseek-flash → lanagent/deepseek-v4.1-flash'),
+    assistantTurn('第一个回答'),
+    humanTurn('后续问题'),
+  ]
+  assert.equal(planContextHandoff(messages, { provider: 'lanagent' }), undefined)
+})
+
+test('handoff: a model change inside the route keeps the vendor state, so no handoff', () => {
+  // Measured: the same chat id answered the same question under glm-5.3 and then
+  // under deepseek-v4.1-flash — the vendor's conversation is not model-scoped.
+  const messages = [
+    humanTurn('一'), assistantTurn('二'), humanTurn('三'),
+    switchNotice('glm-5.3 → deepseek-v4.1-flash'),
+  ]
+  assert.equal(planContextHandoff(messages, { provider: 'lanagent' }), undefined)
+})
+
+test('handoff: only the segment after the last switch away from the route is folded', () => {
+  const messages = [
+    humanTurn('Q1'), assistantTurn('A1'),
+    switchNotice('deepseek-official/deepseek-flash → lanagent/glm-5.3'),
+    humanTurn('Q2'), assistantTurn('A2'),
+    switchNotice('lanagent/glm-5.3 → deepseek-official/deepseek-flash'),
+    humanTurn('Q3'), assistantTurn('A3'),
+    humanTurn('Q4'),
+    switchNotice('deepseek-official/deepseek-flash → lanagent/deepseek-v4.1-flash'),
+  ]
+  const handoff = planContextHandoff(messages, { provider: 'lanagent' })
+  assert.equal(handoff.from, 'deepseek-official')
+  assert.deepEqual(handoff.entries.map((entry) => entry.text), ['Q3', 'A3'])
+})
+
+test('handoff: a long history keeps the newest entries and reports what it dropped', () => {
+  const messages = []
+  for (let index = 0; index < 40; index += 1) {
+    messages.push(humanTurn('问题 ' + index + ' ' + 'x'.repeat(400)))
+    messages.push(assistantTurn('回答 ' + index + ' ' + 'y'.repeat(400)))
+  }
+  messages.push(humanTurn('当前请求'))
+  messages.push(switchNotice('deepseek-official/deepseek-flash → lanagent/deepseek-v4.1-flash'))
+  const handoff = planContextHandoff(messages, { provider: 'lanagent', totalLimit: 1000, entryLimit: 400 })
+  assert.ok(handoff.omitted > 0)
+  assert.ok(handoff.entries.length > 0)
+  assert.ok(handoff.entries.at(-1).text.includes('回答 39'), 'the newest turn survives the bound')
+  const rendered = renderContextHandoff(handoff)
+  assert.ok(rendered.length < 1400)
+  assert.match(rendered, /更早的 \d+ 条已省略/)
+})
+
+test('handoff: injected state (clock, AGENTS.md, runtime) is not folded in', () => {
+  const messages = [
+    { role: 'user', source: { kind: 'agent-instructions' }, content: [{ type: 'text', text: 'AGENTS.md 正文' }] },
+    { role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: '时间采样' }] },
+    humanTurn('真实问题'),
+    assistantTurn('真实回答'),
+    humanTurn('当前请求'),
+    switchNotice('deepseek-official/deepseek-flash → lanagent/deepseek-v4.1-flash'),
+  ]
+  const handoff = planContextHandoff(messages, { provider: 'lanagent' })
+  assert.deepEqual(handoff.entries.map((entry) => entry.text), ['真实问题', '真实回答'])
+})
+
+test('handoff: a conversation without a trailing user entry is left untouched', () => {
+  const conversation = [{ role: 'assistant', content: 'x' }]
+  const handoff = { from: 'deepseek-official', entries: [{ role: 'user', text: 'a' }], omitted: 0 }
+  assert.deepEqual(applyContextHandoff(conversation, handoff), [{ role: 'assistant', content: 'x' }])
+  assert.deepEqual(applyContextHandoff(conversation, undefined), [{ role: 'assistant', content: 'x' }])
+})
+
+test('projection: the DSH model-switch notice is meta and never replayed to the vendor', () => {
+  const { conversation } = projectConversation([
+    humanTurn('问题'),
+    switchNotice('deepseek-official/deepseek-flash → lanagent/deepseek-v4.1-flash'),
+  ], { reanchor: false })
+  assert.deepEqual(conversation, [{ role: 'user', content: '问题' }])
 })
 
 test('rules: a bridge note precedes the DSH prompt, and light calls add a no-tools rule', () => {

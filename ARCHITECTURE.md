@@ -22,6 +22,43 @@ WS    /ws-api/coagent/<session-id>     → tool calls, answered by this plugin
 - The stream is a sequence of cumulative block snapshots, so the decoder
   differences blocks by id instead of appending blindly.
 
+## Context handoff on a provider switch
+
+The vendor's server keeps its OWN conversation, keyed by `chat_id`, and reads a
+request's `messages` for one thing only: the tail `user` entry is the task.
+Everything above it is discarded — measured 2026-12-01, a chat sent
+[user "记住口令：蓝鲸42", assistant "好的", user "口令是什么？"] answered that it
+had received no 口令 at all (string content, block content and a `system` entry
+fail alike), while the same `chat_id` asked a second time answered "蓝鲸42", and
+kept answering it after the model was switched inside the route. So the state is
+server-side and route-scoped, not model-scoped.
+
+A DSH session switched onto `lanagent` from another provider therefore starts
+the vendor's conversation from nothing: the replayed transcript does not reach
+it. Measured 2026-12-01 (session 9fd59dc1): a `deepseek-official` turn had read
+an image and answered it, `lanagent/deepseek-v4.1-flash` then replied that it had
+received no image at all.
+
+`planContextHandoff()` (`src/request.js`) closes that gap using the transcript
+itself. DSH appends a `model-selection` notice (`[model changed: …]`,
+`source.summary` = `"<from> → <to>"`) to the step that changes route, so:
+
+- the last notice must sit at or after the last human prompt (a later human turn
+  pushes it into history, which is what stops a re-injection every turn);
+- its target must be this route and its source a different provider — a model
+  change inside the route keeps the vendor state;
+- the folded text starts after the last notice that left the route, so only the
+  segment the vendor never saw is repeated.
+
+The block is prepended to the task entry (the only channel the vendor reads),
+bounded to 8 000 characters with the newest entries kept, and skips injected
+state (AGENTS.md splice, runtime snapshot, clock). The DSH switch notice itself
+is no longer replayed as user text. Auxiliary calls (title, compaction) never
+hand off, and `contextHandoff: false` turns it off. A forked or imported session
+that never carried a switch notice still starts from an empty vendor state; that
+case is not detected.
+
+
 ## The vendor-request seam
 
 Every tool request — the eight agent tools, DSH passthrough names, and `mcp__*`
@@ -394,6 +431,18 @@ dsh web >> ~/.dsh/logs/host.log 2>&1
 
 ### Known limitations
 
+- This route drives an AGENT, not a model: the vendor reads its task from the
+  last `user` entry of the projected transcript, runs the task on its own side,
+  and answers a summarization request from its own environment rather than from
+  the replayed prefix. Two consequences are load-bearing. (1) A retried step
+  whose transcript ends on a tool result would hand the vendor the tool output as
+  the task, so `projectConversation()` echoes the last human prompt after it
+  (`REANCHOR_PREFIX`). (2) **Auxiliary calls must not be routed here**: configure
+  `summarizationProvider`/`summarizationModel` on the preset's `compaction-basic`
+  row and `provider`/`model` on `session-title-llm`, both pointing at a plain
+  model route. Measured 2026-11-30 (session 4a133513): five compaction checkpoints
+  summarized the vendor's own boot context ("no user task yet") while the session
+  was mid-task, and the model lost the task it was working on.
 - Tool calls do not enter DSH's model-visible transcript by default
   (`ctx.tools.execute()` does not write `tool/call` — that is the agent loop's
   job). In a PTC session they do appear as `run_code` sub-dispatches

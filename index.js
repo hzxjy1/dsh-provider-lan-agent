@@ -43,7 +43,7 @@ import {
 import { LanAgentCatalog, INPUT_MODALITIES } from './src/catalog.js'
 import { LanAgentError, FailureCode, isVendorTaskBusy } from './src/errors.js'
 import { deploymentValue } from './src/deployment.js'
-import { buildRules, buildTaskAgentBody, projectConversation } from './src/request.js'
+import { applyContextHandoff, buildRules, buildTaskAgentBody, planContextHandoff, projectConversation } from './src/request.js'
 import { createJsonStreamParser, createStreamMapper } from './src/stream.js'
 import { createAuditWriter } from './src/audit.js'
 import { readAuditTail } from './src/auditFeed.js'
@@ -230,6 +230,8 @@ function buildConfig(z) {
       .description('Deadline for a tool that is actually RUNNING on the out-of-band (bridge) route; the loop route and approval waits have their own budgets.'),
     requestTimeoutMs: z.natural().default(600_000)
       .description('Whole-request deadline. The vendor has measured 282-312s silent gaps, so a 300s deadline used to cut its turns into errors.'),
+    contextHandoff: z.boolean().default(true)
+      .description('Fold the turns above a provider switch into the task: the vendor ignores the replayed messages and reads only the last user entry, so a session switched onto this route would otherwise start blind.'),
   })
 }
 
@@ -260,7 +262,7 @@ const THINK_OFF = new Set(['', 'off', 'none', 'no', 'disabled', 'minimal'])
  * installed third-party providers do.
  */
 class LanAgentAdapter {
-  constructor({ route, baseURL, user, auth, catalog, logger, systemPromptMode, thinkMode, purposePolicy, toolChannel, toolTimeoutMs, approvalTimeoutMs, requestTimeoutMs, collectSkills, collectToolbox, createToolHandler, loopRoute, loopMode, loopCallStyle, loopBudgetMs, toolboxName, audit, resolveCwd, resolveTool, availableTools, measurePressure }) {
+  constructor({ route, baseURL, user, auth, catalog, logger, systemPromptMode, thinkMode, purposePolicy, toolChannel, toolTimeoutMs, approvalTimeoutMs, requestTimeoutMs, collectSkills, collectToolbox, createToolHandler, loopRoute, loopMode, loopCallStyle, loopBudgetMs, toolboxName, audit, resolveCwd, resolveTool, availableTools, measurePressure, contextHandoff }) {
     this.route = route
     this.baseURL = String(baseURL ?? '').replace(/\/+$/, '')
     if (this.baseURL.length === 0) {
@@ -292,6 +294,8 @@ class LanAgentAdapter {
     this.audit = audit
     this.resolveCwd = resolveCwd
     this.measurePressure = measurePressure
+    /** Fold pre-switch provider turns into the task (see planContextHandoff in src/request.js). */
+    this.contextHandoff = contextHandoff !== false
     /** Live turn controllers, aborted on dispose. */
     this.active = new Set()
   }
@@ -384,6 +388,21 @@ class LanAgentAdapter {
     const chatId = chatIdFor(sessionKey, purpose)
     const sessionId = randomId()
 
+    // An auxiliary call (session title, compaction) through this route is answered
+    // by the vendor AGENT from its own environment, not from the replayed
+    // transcript: measured 2026-11-30 (session 4a133513), five checkpoints read
+    // "未收到任何用户任务…" while the session was mid-task. DSH can route these to a
+    // plain model (`compaction-basic.summarizationProvider`,
+    // `session-title-llm.provider/model`); say so once per purpose instead of
+    // letting the summary silently describe the wrong conversation.
+    if (purpose === 'compaction' || purpose === 'session-title') {
+      this.auxiliaryWarned ??= new Set()
+      if (!this.auxiliaryWarned.has(purpose)) {
+        this.auxiliaryWarned.add(purpose)
+        this.logger?.warn?.(`lanagent: ${purpose} is an auxiliary call; the vendor agent answers it from its own environment. Route it to a plain model (compaction-basic.summarizationProvider / session-title-llm.provider+model).`)
+      }
+    }
+
     const controller = new AbortController()
     let timedOut = false
     let timeout = setTimeout(() => {
@@ -439,7 +458,30 @@ class LanAgentAdapter {
         this.loopRoute.drop(routeKey)
       }
 
-      const { conversation, systemParts } = projectConversation(options.messages)
+      // Auxiliary calls (title, compaction) must keep their injected directive as
+      // the last user entry; everything else re-anchors the human prompt when the
+      // transcript ends on a tool result (src/request.js, REANCHOR_PREFIX).
+      const projected = projectConversation(options.messages, { reanchor: purpose === undefined })
+      const { systemParts, reanchored } = projected
+      const conversation = projected.conversation
+      // A DSH session switched onto this route mid-conversation starts the vendor's
+      // own conversation from nothing: it ignores the replayed messages and keeps
+      // only its own server-side state per chat id (measured 2026-12-01). The turns
+      // above the switch are therefore folded into the task itself — the one channel
+      // the vendor reads. Auxiliary calls (title, compaction) never hand off.
+      if (this.contextHandoff && purpose === undefined) {
+        const handoff = planContextHandoff(options.messages, { provider: this.route })
+        if (handoff !== undefined) {
+          applyContextHandoff(conversation, handoff)
+          this.logger?.info?.(`lanagent: context handoff — folded ${handoff.entries.length} earlier ${handoff.from} turn(s) into the task`)
+        }
+      }
+      if (reanchored !== undefined) {
+        // This POST is not a fresh human turn: the step is a retry of a loop
+        // step whose resumed vendor stream died empty. Without the echo the
+        // vendor would take the tool result for the task and never answer.
+        this.logger?.debug?.('lanagent: the transcript ends on a tool result; re-anchored the human prompt so the vendor reads it as the task')
+      }
 
       // Pick the call style from the prompt itself when it announces a PTC
       // presentation, so the very first call is already correct.
@@ -1710,6 +1752,7 @@ export function apply(ctx, config) {
     toolTimeoutMs,
     approvalTimeoutMs,
     requestTimeoutMs,
+    contextHandoff: configValue(config, 'contextHandoff', true) !== false,
     collectSkills,
     collectToolbox,
     createToolHandler,

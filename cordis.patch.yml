@@ -127,6 +127,16 @@
           # vendor tasks ("Task <id> not found"), so a continuable child had no
           # way to reach its DSH parent until this was published.
           - send_message
+          # Agent Teams task board. Members running on the vendor agent receive
+          # DSH's team policy in the system prompt, so without these four names
+          # they see the rules but cannot list, claim, or complete shared tasks
+          # (measured 2026-12-01: "团队策略有、任务板工具没有"). Published as
+          # four explicit names rather than a `team_task_*` prefix so the bridge
+          # stays auditable; the schemas are small.
+          - team_task_create
+          - team_task_get
+          - team_task_list
+          - team_task_update
         # Auto mode publishes every tool of every loaded MCP server. Measured on
         # 2026-10-27: 48 (7 plain + 12 browser + 12 serial + 8 remote-host + 9
         # desktop) — exactly at the old cap. The cap drops the TAIL of the list,
@@ -170,6 +180,12 @@
         # The vendor has measured 282–312s silent gaps; at 300s our deadline cut
         # them into "the turn exceeded the 300s request timeout" errors.
         requestTimeoutMs: 600000
+        # The vendor ignores a request's replayed `messages` and keeps its own
+        # conversation per chat id, so a DSH session SWITCHED onto this route
+        # would answer as if it had just started (measured 2026-12-01). true
+        # folds the turns above the switch into the task; false restores the
+        # old start-blind behaviour.
+        contextHandoff: true
         # toolAuditFile is normally disabled (leave it empty). This deployment
         # enables it because otherwise the host's stdout — a tty here — is the
         # only trace of a vendor tool request. The JSONL records every vendor tool
