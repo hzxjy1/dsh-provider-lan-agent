@@ -29,6 +29,8 @@ export const FailureCode = {
   emptyResponse: 'EMPTY_RESPONSE',
   /** The vendor refused the turn for capacity reasons (DSH's retryable RATE_LIMIT). */
   rateLimited: 'RATE_LIMIT',
+  /** The turn carries content this route cannot deliver (an unreadable or unsupported image). */
+  unsupportedContent: 'UNSUPPORTED_CONTENT',
 }
 
 /** Vendor application codes that mean the JWT is gone and a re-login may help. */

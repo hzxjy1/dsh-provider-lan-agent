@@ -22,8 +22,15 @@
 
 import { SUBAGENT_TOOL_NAME } from './vendorName.js'
 
-/** Placeholder text for an image part; this route is text-only in v1. */
-const IMAGE_NOTE = '[图片已省略：lanagent 路由当前只支持文本输入]'
+/**
+ * Placeholder text for an image part.
+ *
+ * Used while the projected history is the only channel — a text-only group, or
+ * an image in an earlier turn the vendor never reads. When the image itself is
+ * delivered in the task's `contextList`, the adapter removes this note from that
+ * entry again (index.js) so the model is not told the image was dropped.
+ */
+export const IMAGE_NOTE = '[图片已省略：lanagent 路由当前只支持文本输入]'
 
 /** Long tool payloads are folded, not reproduced; the model only needs the gist. */
 const FOLD_LIMIT = 2000

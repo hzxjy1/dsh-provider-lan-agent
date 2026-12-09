@@ -43,7 +43,7 @@ import {
 import { LanAgentCatalog, INPUT_MODALITIES } from './src/catalog.js'
 import { LanAgentError, FailureCode, isVendorTaskBusy } from './src/errors.js'
 import { deploymentValue } from './src/deployment.js'
-import { applyContextHandoff, buildRules, buildTaskAgentBody, planContextHandoff, projectConversation } from './src/request.js'
+import { applyContextHandoff, buildRules, buildTaskAgentBody, IMAGE_NOTE, planContextHandoff, projectConversation } from './src/request.js'
 import { createJsonStreamParser, createStreamMapper } from './src/stream.js'
 import { createAuditWriter } from './src/audit.js'
 import { readAuditTail } from './src/auditFeed.js'
@@ -296,6 +296,43 @@ function reasoningFor(entry) {
 }
 
 /**
+ * Image limits the vendor enforces, measured 2026-12-09 from the upload rules
+ * its own Web client applies: PNG/JPEG/GIF/WebP, at most 2 MB each and at most
+ * three per message, delivered as a data URL.
+ */
+const IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp'])
+const IMAGE_MAX_BYTES = 2 * 1024 * 1024
+const IMAGE_MAX_COUNT = 3
+const IMAGE_EXTENSIONS = Object.freeze({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' })
+
+/**
+ * The image blocks of the turn's own human prompt.
+ *
+ * Only the newest human prompt counts: the vendor reads exactly one entry of
+ * `messages` — the tail `user` turn, its task (design notes §23) — so images
+ * from earlier turns would be advertised to DSH but never reach the model.
+ * Offloaded occurrences are already replaced by placeholders before dispatch.
+ *
+ * @param {readonly object[]} messages DSH `GenerateOptions.messages`.
+ * @returns {object[]} the image blocks of the newest human prompt.
+ */
+function lastTurnImages(messages) {
+  const list = messages ?? []
+  for (let index = list.length - 1; index >= 0; index -= 1) {
+    const message = list[index]
+    if (message === null || typeof message !== 'object' || message.role !== 'user') continue
+    const source = message.source
+    // DSH requires `source`; be lenient for one-shot callers that omit it, but
+    // never treat injected state (AGENTS.md splice, runtime snapshot) as human.
+    if (source !== null && typeof source === 'object' && source.kind !== 'user') continue
+    if (!Array.isArray(message.content)) continue
+    const images = message.content.filter((block) => block?.type === 'image' && block.offloaded !== true)
+    if (images.length > 0) return images
+  }
+  return []
+}
+
+/**
  * The adapter: one turn = one HTTP stream plus one tool channel.
  *
  * Deliberately NOT an `LlmAdapter` subclass. The service calls every method
@@ -307,7 +344,7 @@ function reasoningFor(entry) {
  * installed third-party providers do.
  */
 class LanAgentAdapter {
-  constructor({ route, baseURL, user, auth, catalog, logger, systemPromptMode, thinkMode, purposePolicy, toolChannel, toolTimeoutMs, approvalTimeoutMs, requestTimeoutMs, collectSkills, collectToolbox, createToolHandler, loopRoute, loopMode, loopCallStyle, loopBudgetMs, toolboxName, audit, resolveCwd, resolveTool, availableTools, measurePressure, contextHandoff }) {
+  constructor({ route, baseURL, user, auth, catalog, logger, systemPromptMode, thinkMode, purposePolicy, toolChannel, toolTimeoutMs, approvalTimeoutMs, requestTimeoutMs, collectSkills, collectToolbox, createToolHandler, loopRoute, loopMode, loopCallStyle, loopBudgetMs, toolboxName, audit, resolveCwd, resolveTool, availableTools, measurePressure, contextHandoff, resolveAttachments }) {
     this.route = route
     this.baseURL = String(baseURL ?? '').replace(/\/+$/, '')
     if (this.baseURL.length === 0) {
@@ -339,6 +376,8 @@ class LanAgentAdapter {
     this.audit = audit
     this.resolveCwd = resolveCwd
     this.measurePressure = measurePressure
+    /** Per-turn lookup of the mounted attachment store; undefined when the composition mounts none. */
+    this.resolveAttachments = resolveAttachments
     /** Fold pre-switch provider turns into the task (see planContextHandoff in src/request.js). */
     this.contextHandoff = contextHandoff !== false
     /** Live turn controllers, aborted on dispose. */
@@ -371,8 +410,21 @@ class LanAgentAdapter {
    * @param {string} _model
    * @param {{width: number, height: number, bytes: number}} image
    */
+  /**
+   * The request image the vendor can take.
+   *
+   * Dimensions are preserved (never enlarged); the byte target is the vendor's
+   * own 2 MB ceiling, so the attachment service re-encodes anything larger down
+   * its quality ladder instead of the vendor refusing the turn. The base-class
+   * default would ask for the source byte count and let an oversized original
+   * through.
+   *
+   * @param {string} _provider
+   * @param {string} _model
+   * @param {{width: number, height: number, bytes: number}} image
+   */
   imageRequestTarget(_provider, _model, image) {
-    return { width: image.width, height: image.height, maxBytes: image.bytes }
+    return { width: image.width, height: image.height, maxBytes: IMAGE_MAX_BYTES }
   }
 
   async listModels(provider) {
@@ -528,6 +580,30 @@ class LanAgentAdapter {
         // step whose resumed vendor stream died empty. Without the echo the
         // vendor would take the tool result for the task and never answer.
         this.logger?.debug?.('lanagent: the transcript ends on a tool result; re-anchored the human prompt so the vendor reads it as the task')
+      }
+
+      // Images ride in the tail `user` entry's `contextList` — the field the
+      // vendor's own Web client fills. The vendor reads only that entry as the
+      // task, so the turn's images are taken from the current human prompt.
+      const contextList = await this.#imageContextList(options, controller.signal)
+      if (contextList !== undefined) {
+        const tail = conversation[conversation.length - 1]
+        if (tail?.role === 'user') {
+          tail.contextList = contextList
+          // The projection replaced each image with a "text only" note; the
+          // image travels beside the text now, so drop the contradiction from
+          // the task itself rather than telling the model it was left out.
+          if (typeof tail.content === 'string') {
+            tail.content = tail.content.split(IMAGE_NOTE).join('').trim()
+            // An image-only prompt leaves no text at all; the vendor still reads
+            // the entry's `content` as the task, so give it one that describes
+            // the actual request instead of an empty string.
+            if (tail.content.length === 0) tail.content = '（用户发送了图片，请查看图片后回答。）'
+          }
+          this.logger?.debug?.(`lanagent: attaching ${contextList.length} image(s) to the task`)
+        } else {
+          this.logger?.warn?.('lanagent: this turn carries images but the projected task has no trailing user entry; the images were not sent')
+        }
       }
 
       // Pick the call style from the prompt itself when it announces a PTC
@@ -1081,6 +1157,73 @@ class LanAgentAdapter {
     return THINK_OFF.has(id) ? 'no' : 'yes'
   }
 
+  /**
+   * The vendor's `contextList` for this turn's images, or undefined when the
+   * turn has none.
+   *
+   * DSH hands the adapter durable `ImageBlock` references only; the bytes come
+   * from the mounted attachment store, which derives a request version within
+   * `imageRequestTarget`'s bound. The vendor takes them as a base64 data URL in
+   * `messages[].contextList`, the same shape its Web client sends (measured
+   * 2026-12-09: a red test PNG sent this way was correctly answered "红色").
+   *
+   * @param {object} options DSH `GenerateOptions`.
+   * @param {AbortSignal} signal
+   * @returns {Promise<object[]|undefined>}
+   */
+  async #imageContextList(options, signal) {
+    const blocks = lastTurnImages(options.messages)
+    if (blocks.length === 0) return undefined
+    const attachments = this.resolveAttachments?.()
+    if (attachments === undefined || typeof attachments.readImageRequest !== 'function') {
+      throw new LanAgentError(
+        'lanagent: this turn carries an image, but the composition mounts no attachment service to read it',
+        { code: FailureCode.unsupportedContent },
+      )
+    }
+    if (blocks.length > IMAGE_MAX_COUNT) {
+      this.logger?.warn?.(`lanagent: ${blocks.length} images in the task; the vendor accepts ${IMAGE_MAX_COUNT} per message — sending the newest ${IMAGE_MAX_COUNT}`)
+    }
+    const contextList = []
+    for (const [index, block] of blocks.slice(-IMAGE_MAX_COUNT).entries()) {
+      const version = await attachments.readImageRequest(
+        block.attachment,
+        this.imageRequestTarget(this.route, options.model, block.attachment),
+        signal,
+      )
+      const mediaType = String(version?.mediaType ?? '')
+      if (!IMAGE_MEDIA_TYPES.has(mediaType)) {
+        throw new LanAgentError(
+          `lanagent: the vendor does not accept ${mediaType.length > 0 ? mediaType : 'this'} images`,
+          { code: FailureCode.unsupportedContent },
+        )
+      }
+      const data = version.data instanceof Uint8Array ? version.data : new Uint8Array(version.data ?? [])
+      if (data.length === 0) {
+        throw new LanAgentError('lanagent: the attachment service returned no image bytes', { code: FailureCode.unsupportedContent })
+      }
+      if (data.length > IMAGE_MAX_BYTES) {
+        throw new LanAgentError(
+          `lanagent: the request image is ${Math.ceil(data.length / 1024)} KB, over the vendor's ${IMAGE_MAX_BYTES / 1024} KB limit`,
+          { code: FailureCode.unsupportedContent },
+        )
+      }
+      contextList.push({
+        id: `img-${index}`,
+        type: 'img',
+        fileName: `image-${index + 1}.${IMAGE_EXTENSIONS[mediaType] ?? 'png'}`,
+        filePath: '',
+        from: 'ImageUpload',
+        isHidden: false,
+        status: null,
+        isSelected: false,
+        selection: null,
+        content: `data:${mediaType};base64,${Buffer.from(data).toString('base64')}`,
+      })
+    }
+    return contextList
+  }
+
   /** The call style learned (or pinned) for one session. */
   #styleFor(sessionKey) {
     return this.loopStyle.get(sessionKey) ?? 'native'
@@ -1310,6 +1453,7 @@ export function apply(ctx, config) {
   injectInto(['tools'], (scoped) => { injected.tools = scoped.tools ?? scoped.get?.('tools') })
   injectInto(['agents'], (scoped) => { injected.agents = scoped.get?.('agents') })
   injectInto(['sessions'], (scoped) => { injected.sessions = scoped.get?.('sessions') })
+  injectInto(['attachments'], (scoped) => { injected.attachments = scoped.attachments ?? scoped.get?.('attachments') })
   const lookup = (name) => {
     const direct = ctx.get?.(name)
     if (direct !== undefined) return { service: direct, source: 'direct' }
@@ -1863,6 +2007,9 @@ export function apply(ctx, config) {
     audit,
     resolveCwd: (sessionId) => resolveTurnContext(sessionId).cwd,
     measurePressure,
+    // Images are durable references by the time they reach the adapter; only
+    // the mounted attachment store can turn one into request bytes.
+    resolveAttachments: () => lookup('attachments').service,
   })
 
   ctx.llm.registerAdapter([route], adapter)

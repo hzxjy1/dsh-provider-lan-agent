@@ -453,8 +453,13 @@ dsh web >> ~/.dsh/logs/host.log 2>&1
   SEARCH block match the file exactly" message to the model.
 - Every turn carries ~15.8K tokens of vendor system prompt, independent of the
   turn's content.
-- Text only: the request body has no image field, and v1 announces
-  `inputModalities: ['text']`.
+- Images ride in `messages[].contextList` (`{type: "img", content: <data URL>}`),
+  the field the vendor's Web client fills, and the group's own `vision` flag
+  decides whether the entry announces `inputModalities: ['text', 'image']`.
+  The vendor takes PNG/JPEG/GIF/WebP up to 2 MB each and 3 per message
+  (measured 2026-12-09; `imageRequestTarget` asks the attachment service for a
+  version within that byte bound). Only the task's own human prompt contributes
+  images: the vendor reads exactly the tail `user` entry.
 - Context 204800, output 16384 (measured from the vendor's 25 model definitions).
 - `token_usage.used_tokens` is the vendor agent's own session counter for a
   `chatId`, not this request's prompt. The plugin reports it through
