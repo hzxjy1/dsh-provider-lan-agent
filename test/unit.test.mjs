@@ -1092,6 +1092,110 @@ test('adapter: the task-agent request carries the account as X-Uid', async () =>
   }
 })
 
+test('adapter: the group\'s reasoning levels reach the picker and the request body', async () => {
+  // `model_groups` lists the levels the group accepts (`think` array); the Web
+  // client's 推理等级 selector is built from it and the body `think` takes the
+  // same strings verbatim. Measured 2026-12-08: every advertised level is
+  // accepted by `task-agent`.
+  const entry = { contextWindow: 204800, maxTokens: 16384, thinkLevels: ['no', 'low', 'high', 'max'] }
+  const payload = JSON.stringify({
+    code: '0',
+    data: { block: [{ id: 'a', type: 'text', content: 'ok' }], task_status: 'completed' },
+  })
+  const response = {
+    ok: true,
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(payload))
+        controller.close()
+      },
+    }),
+  }
+  const originalFetch = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), body: init?.body })
+    return response
+  }
+  try {
+    const adapter = new LanAgentAdapter({
+      route: 'lanagent',
+      baseURL: 'http://lanagent.test',
+      user: 'someone',
+      auth: { token: async () => 'jwt' },
+      catalog: {
+        list: async () => [{ id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', inputModalities: ['text'], ...entry }],
+        resolve: async () => entry,
+      },
+      logger: {},
+      systemPromptMode: 'none',
+      thinkMode: 'auto',
+      purposePolicy: 'light',
+      toolChannel: 'disabled',
+      toolTimeoutMs: 1000,
+      requestTimeoutMs: 5000,
+      collectSkills: async () => [],
+      collectToolbox: async () => ({}),
+      createToolHandler: () => () => undefined,
+      loopRoute: undefined,
+      loopMode: 'loop',
+      loopCallStyle: 'auto',
+      loopBudgetMs: 1000,
+      toolboxName: 'dsh_toolbox',
+      audit: () => undefined,
+      resolveCwd: () => '/tmp',
+      resolveTool: () => undefined,
+      availableTools: [],
+      measurePressure: undefined,
+    })
+    const resolved = await adapter.resolveModel('lanagent', 'deepseek-v4.1-flash')
+    assert.deepEqual(resolved.reasoning.efforts.map((effort) => effort.id), entry.thinkLevels)
+    // DSH renders `name`; the vendor client shows off/on/low/high/max.
+    assert.deepEqual(resolved.reasoning.efforts.map((effort) => effort.name), ['off', 'low', 'high', 'max'])
+    // The vendor default is "no thinking" where the group offers it.
+    assert.equal(resolved.reasoning.defaultEffort, 'no')
+    const listed = await adapter.listModels('lanagent')
+    assert.deepEqual(listed[0].reasoning.efforts.length, 4)
+
+    for await (const _ of adapter.stream({
+      provider: 'lanagent',
+      model: 'deepseek-v4.1-flash',
+      reasoningEffort: 'high',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      sessionId: 'session-think',
+      tools: [],
+    })) { /* drain */ }
+    const post = seen.find((call) => call.url.endsWith('/chatbot/v3/task-agent'))
+    assert.ok(post !== undefined, 'the turn must reach task-agent')
+    // The level must survive translation: the vendor reads `think`, not `reasoningEffort`.
+    assert.equal(JSON.parse(post.body).think, 'high')
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('catalog: carries the group\'s reasoning levels and omits them when absent', async () => {
+  const catalog = new LanAgentCatalog({
+    baseURL: 'https://example.invalid',
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        code: '0',
+        data: [
+          { group: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash-1017', think: ['no', 'low', 'high', 'max'] },
+          { group: 'glm-5.3', name: 'glm-5.3', default: true },
+          { group: 'qwen-3.8-flash', name: 'qwen3.8-flash', think: [] },
+        ],
+      }),
+    }),
+  })
+  const models = await catalog.list()
+  assert.deepEqual(models[0].thinkLevels, ['no', 'low', 'high', 'max'])
+  // No levels advertised is "no choice", not an empty selector.
+  assert.equal('thinkLevels' in models[1], false)
+  assert.equal('thinkLevels' in models[2], false)
+})
+
 test('auth: an unreachable service and an empty reference read differently', async () => {
   const unreachable = new LanAgentAuth({ baseURL: 'https://example.invalid', credentials: () => undefined, env: {} })
   await assert.rejects(unreachable.token(), (error) => {

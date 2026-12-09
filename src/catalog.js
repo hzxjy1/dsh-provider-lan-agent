@@ -48,15 +48,32 @@ const DEFAULT_METADATA = Object.freeze({ contextWindow: 204800, maxTokens: 16384
 /** The six groups are text-only here: the request body has no image field. */
 export const INPUT_MODALITIES = Object.freeze(['text'])
 
-/** Turn one vendor group row into the entry shape this adapter advertises. */
-function entryFor(groupId, label) {
+/**
+ * Turn one vendor group row into the entry shape this adapter advertises.
+ *
+ * `think` is the group's own list of reasoning levels (`["low"]`,
+ * `["low","high","max"]`, `["no","low","high","max"]`, `["no","yes"]` on the
+ * live service, 2026-12-08). It is carried verbatim: the request body's `think`
+ * field takes exactly these strings, and the Web client's 推理等级 selector is
+ * built from the same array, so filtering or renaming here would invent a
+ * vocabulary the vendor does not have.
+ *
+ * @param {string} groupId
+ * @param {string} [label]
+ * @param {unknown} [thinkLevels]
+ */
+function entryFor(groupId, label, thinkLevels) {
   const meta = MODEL_METADATA[groupId] ?? DEFAULT_METADATA
+  const levels = Array.isArray(thinkLevels)
+    ? thinkLevels.filter((level) => typeof level === 'string' && level.length > 0)
+    : []
   return {
     id: groupId,
     name: typeof label === 'string' && label.length > 0 ? label : groupId,
     contextWindow: meta.contextWindow,
     maxTokens: meta.maxTokens,
     inputModalities: INPUT_MODALITIES,
+    ...levels.length === 0 ? {} : { thinkLevels: levels },
   }
 }
 
@@ -121,7 +138,7 @@ export class LanAgentCatalog {
       const body = await response.json()
       const rows = Array.isArray(body?.data) ? body.data : []
       const models = rows
-        .map((row) => (typeof row?.group === 'string' && row.group.length > 0 ? entryFor(row.group, row.name) : undefined))
+        .map((row) => (typeof row?.group === 'string' && row.group.length > 0 ? entryFor(row.group, row.name, row.think) : undefined))
         .filter((model) => model !== undefined)
       if (models.length === 0) throw new Error('empty model_groups payload')
       this.cache = { at: Date.now(), models }

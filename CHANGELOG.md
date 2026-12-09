@@ -11,8 +11,8 @@
   against the live service with one JWT: without the header one row (`glm-5.3`),
   with `X-Uid: <account>` five rows (`glm-5.3`, `glm-5.3-flash`,
   `deepseek-v4.1-flash`, `qwen-3.8-flash`, `qwen-3.7-flash`) — the same five the
-  vendor's Web client lists for that account. Both the vendor's own origin and
-  its `aiplus` origin answer identically, so this is the API's contract and not
+  vendor's Web client lists for that account. Two different origins of the same
+  service answer identically, so this is the API's contract and not
   a deployment quirk. `Authorization` proves the caller logged in but does not
   decide the grant, so a third-party client that omits `X-Uid` silently shows a
   single model and can therefore only ever call the default one.
@@ -24,11 +24,33 @@
   (the documented deployment). The header is omitted when no account resolves,
   so a deployment without one keeps the previous request shape.
 
+### Added
+
+- **The route now offers the vendor's reasoning levels in the picker.** Each
+  group in `model_groups` carries a `think` array — the levels its own client
+  puts behind 推理等级 — and the request body's `think` field takes exactly
+  those strings. Measured 2026-12-08 against the live service: `["low"]` for
+  `glm-5.3`, `["low","high","max"]` for `glm-5.3-flash`,
+  `["no","low","high","max"]` for `deepseek-v4.1-flash`, `["no","yes"]` for the
+  qwen groups; a turn carrying any advertised level verbatim is accepted (the
+  three levels of `deepseek-v4.1-flash` were each run, none was refused).
+
+  The catalog now carries that array, and `resolveModel`/`listModels` project it
+  as DSH reasoning metadata: one effort per level, `id` the vendor's own string
+  and `name` the label its client shows (`off`/`low`/`high`/`max`), with `no` as
+  the default wherever the group offers it and the first level otherwise. A
+  selected level reaches the request body unchanged; groups that advertise no
+  levels (including the static fallback list) declare no reasoning metadata, so
+  they keep the previous single-behaviour turn instead of showing a dead
+  selector.
+
 ### Tests
 
-- Two cases: `auth.account()` resolves through the credential reference and
-  through the plain-config fallback, and a streamed turn's `task-agent` request
-  carries `X-Uid` plus the resolved `user` in its body. `node --test`: 305.
+- Four cases: `auth.account()` resolves through the credential reference and
+  through the plain-config fallback; a streamed turn's `task-agent` request
+  carries `X-Uid` plus the resolved `user`; a group's `think` levels reach both
+  the model metadata and the body `think`; and the catalog carries levels
+  verbatim while omitting them when the row has none. `node --test`: 307.
 
 ## 1.7.4 — 2026-12-01
 
