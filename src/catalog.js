@@ -45,8 +45,18 @@ export const MODEL_METADATA = Object.freeze(Object.fromEntries(
 
 const DEFAULT_METADATA = Object.freeze({ contextWindow: 204800, maxTokens: 16384 })
 
-/** The six groups are text-only here: the request body has no image field. */
+/** Modalities of a group that advertises no image input (or the fallback list). */
 export const INPUT_MODALITIES = Object.freeze(['text'])
+
+/**
+ * Modalities of a group the vendor flags `vision: true`.
+ *
+ * The flag comes from the vendor's own listing (every one of the five groups
+ * measured 2026-12-09 carries it), and the request body does have an image
+ * channel: `messages[].contextList` entries of `{type: "img", content: <data
+ * URL>}`, which is exactly what the vendor's Web client sends.
+ */
+export const IMAGE_MODALITIES = Object.freeze(['text', 'image'])
 
 /**
  * Turn one vendor group row into the entry shape this adapter advertises.
@@ -58,11 +68,16 @@ export const INPUT_MODALITIES = Object.freeze(['text'])
  * built from the same array, so filtering or renaming here would invent a
  * vocabulary the vendor does not have.
  *
+ * `vision` is the row's own image flag. When it is true the entry announces the
+ * `image` modality, which is what makes DSH hand image blocks to this adapter
+ * instead of substituting a text placeholder (see `projectImagesForTextModel`).
+ *
  * @param {string} groupId
  * @param {string} [label]
  * @param {unknown} [thinkLevels]
+ * @param {unknown} [vision]
  */
-function entryFor(groupId, label, thinkLevels) {
+function entryFor(groupId, label, thinkLevels, vision) {
   const meta = MODEL_METADATA[groupId] ?? DEFAULT_METADATA
   const levels = Array.isArray(thinkLevels)
     ? thinkLevels.filter((level) => typeof level === 'string' && level.length > 0)
@@ -72,7 +87,7 @@ function entryFor(groupId, label, thinkLevels) {
     name: typeof label === 'string' && label.length > 0 ? label : groupId,
     contextWindow: meta.contextWindow,
     maxTokens: meta.maxTokens,
-    inputModalities: INPUT_MODALITIES,
+    inputModalities: vision === true ? IMAGE_MODALITIES : INPUT_MODALITIES,
     ...levels.length === 0 ? {} : { thinkLevels: levels },
   }
 }
@@ -138,7 +153,7 @@ export class LanAgentCatalog {
       const body = await response.json()
       const rows = Array.isArray(body?.data) ? body.data : []
       const models = rows
-        .map((row) => (typeof row?.group === 'string' && row.group.length > 0 ? entryFor(row.group, row.name, row.think) : undefined))
+        .map((row) => (typeof row?.group === 'string' && row.group.length > 0 ? entryFor(row.group, row.name, row.think, row.vision) : undefined))
         .filter((model) => model !== undefined)
       if (models.length === 0) throw new Error('empty model_groups payload')
       this.cache = { at: Date.now(), models }

@@ -1174,6 +1174,140 @@ test('adapter: the group\'s reasoning levels reach the picker and the request bo
   }
 })
 
+test('adapter: a turn image reaches the task\'s contextList as a data URL', async () => {
+  // The vendor's Web client sends images as `messages[].contextList` entries of
+  // `{type:"img", content:<data URL>}`; measured 2026-12-09, a red test PNG sent
+  // this way was answered "红色", the same request without it "我没有看到图片".
+  const payload = JSON.stringify({
+    code: '0',
+    data: { block: [{ id: 'a', type: 'text', content: '红色' }], task_status: 'completed' },
+  })
+  const response = {
+    ok: true,
+    body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(payload))
+        controller.close()
+      },
+    }),
+  }
+  const originalFetch = globalThis.fetch
+  const seen = []
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url: String(url), body: init?.body })
+    return response
+  }
+  const targets = []
+  const attachment = { attachmentId: 'sha256:0000000000000000000000000000000000000000000000000000000000000000', mediaType: 'image/png', width: 2, height: 1, bytes: 3 }
+  const adapter = new LanAgentAdapter({
+    route: 'lanagent',
+    baseURL: 'http://lanagent.test',
+    user: 'someone',
+    auth: { token: async () => 'jwt' },
+    catalog: { list: async () => [], resolve: async () => ({ contextWindow: 204800, maxTokens: 16384, inputModalities: ['text', 'image'] }) },
+    logger: {},
+    systemPromptMode: 'none',
+    thinkMode: 'off',
+    purposePolicy: 'light',
+    toolChannel: 'disabled',
+    toolTimeoutMs: 1000,
+    requestTimeoutMs: 5000,
+    collectSkills: async () => [],
+    collectToolbox: async () => ({}),
+    createToolHandler: () => () => undefined,
+    loopRoute: undefined,
+    loopMode: 'loop',
+    loopCallStyle: 'auto',
+    loopBudgetMs: 1000,
+    toolboxName: 'dsh_toolbox',
+    audit: () => undefined,
+    resolveCwd: () => '/tmp',
+    resolveTool: () => undefined,
+    availableTools: [],
+    measurePressure: undefined,
+    resolveAttachments: () => ({
+      readImageRequest: async (ref, target) => {
+        targets.push(target)
+        return { variantId: 'v', attachment: ref, data: new Uint8Array([1, 2, 3]), mediaType: 'image/png', bytes: 3, width: 2, height: 1 }
+      },
+    }),
+  })
+  try {
+    for await (const _ of adapter.stream({
+      provider: 'lanagent',
+      model: 'deepseek-v4.1-flash',
+      messages: [{
+        role: 'user',
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '这张图是什么颜色？' }, { type: 'image', attachment }],
+      }],
+      sessionId: 'session-image',
+      tools: [],
+    })) { /* drain */ }
+    const post = seen.find((call) => call.url.endsWith('/chatbot/v3/task-agent'))
+    assert.ok(post !== undefined, 'the turn must reach task-agent')
+    const messages = JSON.parse(post.body).messages
+    const tail = messages[messages.length - 1]
+    assert.equal(tail.role, 'user')
+    assert.equal(tail.content, '这张图是什么颜色？')
+    assert.equal(tail.contextList.length, 1)
+    assert.equal(tail.contextList[0].type, 'img')
+    assert.equal(tail.contextList[0].from, 'ImageUpload')
+    assert.equal(tail.contextList[0].content, 'data:image/png;base64,AQID')
+    // The vendor's own 2 MB ceiling is what the attachment service must honour.
+    assert.equal(targets[0].maxBytes, 2 * 1024 * 1024)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('adapter: an image with no attachment service fails actionably, not silently', async () => {
+  const adapter = new LanAgentAdapter({
+    route: 'lanagent',
+    baseURL: 'http://lanagent.test',
+    user: 'someone',
+    auth: { token: async () => 'jwt' },
+    catalog: { list: async () => [], resolve: async () => ({ contextWindow: 204800, maxTokens: 16384, inputModalities: ['text', 'image'] }) },
+    logger: {},
+    systemPromptMode: 'none',
+    thinkMode: 'off',
+    purposePolicy: 'light',
+    toolChannel: 'disabled',
+    toolTimeoutMs: 1000,
+    requestTimeoutMs: 5000,
+    collectSkills: async () => [],
+    collectToolbox: async () => ({}),
+    createToolHandler: () => () => undefined,
+    loopRoute: undefined,
+    loopMode: 'loop',
+    loopCallStyle: 'auto',
+    loopBudgetMs: 1000,
+    toolboxName: 'dsh_toolbox',
+    audit: () => undefined,
+    resolveCwd: () => '/tmp',
+    resolveTool: () => undefined,
+    availableTools: [],
+    measurePressure: undefined,
+    resolveAttachments: () => undefined,
+  })
+  const chunks = []
+  for await (const chunk of adapter.stream({
+    provider: 'lanagent',
+    model: 'deepseek-v4.1-flash',
+    messages: [{
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'hi' }, { type: 'image', attachment: { attachmentId: 'sha256:aa', mediaType: 'image/png', width: 1, height: 1, bytes: 1 } }],
+    }],
+    sessionId: 'session-image-none',
+    tools: [],
+  })) chunks.push(chunk)
+  const finish = chunks.at(-1)
+  assert.equal(finish.reason.kind, 'error')
+  assert.equal(finish.reason.failure.code, 'UNSUPPORTED_CONTENT')
+  assert.match(finish.reason.failure.message, /attachment service/)
+})
+
 test('catalog: carries the group\'s reasoning levels and omits them when absent', async () => {
   const catalog = new LanAgentCatalog({
     baseURL: 'https://example.invalid',
@@ -1182,7 +1316,7 @@ test('catalog: carries the group\'s reasoning levels and omits them when absent'
       json: async () => ({
         code: '0',
         data: [
-          { group: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash-1017', think: ['no', 'low', 'high', 'max'] },
+          { group: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash-1017', think: ['no', 'low', 'high', 'max'], vision: true },
           { group: 'glm-5.3', name: 'glm-5.3', default: true },
           { group: 'qwen-3.8-flash', name: 'qwen3.8-flash', think: [] },
         ],
@@ -1194,6 +1328,31 @@ test('catalog: carries the group\'s reasoning levels and omits them when absent'
   // No levels advertised is "no choice", not an empty selector.
   assert.equal('thinkLevels' in models[1], false)
   assert.equal('thinkLevels' in models[2], false)
+  // `vision: true` is what makes DSH hand image blocks over instead of
+  // substituting a text placeholder; a row without it stays text-only.
+  assert.deepEqual(models[0].inputModalities, ['text', 'image'])
+  assert.deepEqual(models[1].inputModalities, ['text'])
+})
+
+test('catalog: the vendor\'s vision flag decides the image modality', async () => {
+  const catalog = new LanAgentCatalog({
+    baseURL: 'https://example.invalid',
+    fetchImpl: async () => ({
+      ok: true,
+      json: async () => ({
+        code: '0',
+        data: [
+          { group: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash-1017', vision: true },
+          { group: 'glm-5.3', name: 'glm-5.3', vision: false },
+          { group: 'qwen-3.8-flash', name: 'qwen3.8-flash' },
+        ],
+      }),
+    }),
+  })
+  const models = await catalog.list()
+  assert.deepEqual(models[0].inputModalities, ['text', 'image'])
+  assert.deepEqual(models[1].inputModalities, ['text'])
+  assert.deepEqual(models[2].inputModalities, ['text'])
 })
 
 test('auth: an unreachable service and an empty reference read differently', async () => {

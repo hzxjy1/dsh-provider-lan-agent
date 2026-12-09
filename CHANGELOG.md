@@ -26,6 +26,24 @@
 
 ### Added
 
+- **The route accepts images.** The vendor's request body was documented here as
+  having no image field; it does — its Web client sends `messages[].contextList`
+  entries of `{type: "img", content: <base64 data URL>}`, and every group
+  advertises `vision: true`. Measured 2026-12-09 against the live service: a red
+  test PNG sent in that field was answered "红色", while the same request without
+  it was answered "我没有看到图片" — so the channel works, the plugin just never
+  filled it.
+
+  Entries now carry the row's `vision` flag into `inputModalities`, which is what
+  makes DSH hand image blocks to this adapter instead of substituting a text
+  placeholder. A turn's images are read from the mounted attachment store as
+  request versions bounded by `imageRequestTarget` (the vendor's 2 MB ceiling,
+  PNG/JPEG/GIF/WebP, 3 per message), attached to the task's `contextList`, and
+  the "text only" note the projection used to insert is removed from that task so
+  the model is not told the image was dropped. A composition that mounts no
+  attachment store fails the turn with `UNSUPPORTED_CONTENT` instead of silently
+  dropping the image.
+
 - **The route now offers the vendor's reasoning levels in the picker.** Each
   group in `model_groups` carries a `think` array — the levels its own client
   puts behind 推理等级 — and the request body's `think` field takes exactly
@@ -50,7 +68,7 @@
   through the plain-config fallback; a streamed turn's `task-agent` request
   carries `X-Uid` plus the resolved `user`; a group's `think` levels reach both
   the model metadata and the body `think`; and the catalog carries levels
-  verbatim while omitting them when the row has none. `node --test`: 307.
+  verbatim while omitting them when the row has none. `node --test`: 310.
 
 ## 1.7.4 — 2026-12-01
 
@@ -639,3 +657,4 @@
 
 - The bridge handler table and `applyOneEdit` from `src/tools.js` (~300 lines).
   `src/tools.js` now holds formatters and the local preflight/memory readers.
+
