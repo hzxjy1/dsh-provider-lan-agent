@@ -251,6 +251,51 @@ function chatIdFor(sessionKey, purpose) {
 const THINK_OFF = new Set(['', 'off', 'none', 'no', 'disabled', 'minimal'])
 
 /**
+ * Every `think` value the vendor accepts in a task body.
+ *
+ * Taken from the live `model_groups` payload (2026-12-08), which lists the
+ * levels per group: `["low"]`, `["low","high","max"]`,
+ * `["no","low","high","max"]`, `["no","yes"]`. A request carrying one of these
+ * verbatim is accepted; the Web client's 推理等级 selector is built from the
+ * same array, so nothing is translated.
+ */
+const THINK_LEVELS = new Set(['no', 'yes', 'low', 'high', 'max'])
+
+/**
+ * Display names for the advertised levels.
+ *
+ * DSH renders `name` verbatim next to each level, and the vendor's own client
+ * shows off/on/low/high/max, so the picker reads the same in both clients while
+ * the wire value (the effort `id`) stays the vendor's own string.
+ */
+const THINK_LABELS = Object.freeze({ no: 'off', yes: 'on', low: 'low', high: 'high', max: 'max' })
+
+/**
+ * DSH reasoning metadata for one catalog entry.
+ *
+ * Returns `{}` when the group advertises no levels, which is also the shape for
+ * the static fallback list: DSH treats absent metadata as "no choice", so a
+ * deployment that cannot reach the catalog keeps the old single-behaviour turn
+ * instead of advertising a selector that would do nothing.
+ *
+ * @param {{thinkLevels?: string[]}} [entry]
+ */
+function reasoningFor(entry) {
+  const levels = Array.isArray(entry?.thinkLevels)
+    ? entry.thinkLevels.filter((level) => THINK_LEVELS.has(level))
+    : []
+  if (levels.length === 0) return {}
+  return {
+    reasoning: {
+      efforts: levels.map((id) => ({ id, name: THINK_LABELS[id] ?? id })),
+      // The vendor's own default is "no thinking" where it offers that level;
+      // otherwise the first level it lists (glm-5.3 offers `low` alone).
+      defaultEffort: levels.includes('no') ? 'no' : levels[0],
+    },
+  }
+}
+
+/**
  * The adapter: one turn = one HTTP stream plus one tool channel.
  *
  * Deliberately NOT an `LlmAdapter` subclass. The service calls every method
@@ -337,6 +382,7 @@ class LanAgentAdapter {
       id: model.id,
       name: model.name,
       inputModalities: model.inputModalities,
+      ...reasoningFor(model),
     }))
   }
 
@@ -349,6 +395,7 @@ class LanAgentAdapter {
       inputModalities: entry.inputModalities ?? INPUT_MODALITIES,
       context: { contextWindow: entry.contextWindow },
       defaultMaxTokens: entry.maxTokens,
+      ...reasoningFor(entry),
     }
   }
 
@@ -1015,11 +1062,22 @@ class LanAgentAdapter {
     return run.call(this)
   }
 
-  /** The vendor's `think` flag is a boolean, so an effort id only picks a side. */
+  /**
+   * The vendor's request `think` value.
+   *
+   * Once the catalog advertises the group's levels, DSH validates the selection
+   * against them and passes the effort id here, and the vendor takes that exact
+   * string (`no`/`yes`/`low`/`high`/`max`). The old boolean reading survives for
+   * every group that advertises no levels — the static fallback list — and for
+   * deployments that force `thinkMode`, where an effort id only picks a side.
+   *
+   * @param {string} [effort]
+   */
   #thinkFor(effort) {
     if (this.thinkMode === 'on') return 'yes'
     if (this.thinkMode === 'off') return 'no'
     const id = typeof effort === 'string' ? effort.trim().toLowerCase() : ''
+    if (THINK_LEVELS.has(id)) return id
     return THINK_OFF.has(id) ? 'no' : 'yes'
   }
 
