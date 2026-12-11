@@ -4,6 +4,32 @@
 
 ### Fixed
 
+- **Tool calls reach the bridge again: the coagent socket path carries the
+  account segment.** The server registers a session's tool worker under
+  `/ws-api/coagent/<account>/<session-id>`, and that worker is what receives the
+  agent's tool calls. This plugin connected to
+  `/ws-api/coagent/<session-id>` only. The socket still opened and answered
+  heartbeats, so nothing looked broken on our side — but no worker was
+  registered, and every tool the vendor's agent called was answered by the
+  SERVER with `Worker index not found for session <session-id>`. The vendor's
+  model then reported that text to the user as a broken tool ("The Skill tool
+  failed", "Bash errors with Worker index not found"), and no tool call ever
+  reached DSH's loop: the audit log has no bridged call after 2026-12-09 10:17,
+  and the turns after it show `calls=N executed=0`.
+
+  Measured 2026-12-11 against the live service with the same task and the same
+  credential: on the one-segment path the socket saw zero tool calls and the
+  model answered with the worker error; on `<account>/<session-id>` the socket
+  received `get_environment_info` followed by the agent's `execute_command`
+  calls. The account segment is the login account lowercased, with a trailing
+  `0` appended when it does not already end in a digit — the vendor CLI's own
+  rule for the same path.
+
+  `coagentAccountSegment()` / `coagentChannelPath()` build the path; a
+  deployment that resolves no account keeps the previous one-segment path
+  instead of opening a socket the server cannot attribute. Tests: the segment
+  and path rules, including the empty-account fallback.
+
 - **The model picker no longer advertises a fraction of the account's grant.**
   `GET /chatbot/v3/model_groups` tailors its answer to the caller's identity:
   with a valid JWT but no `X-Uid` header it returns only the account's default

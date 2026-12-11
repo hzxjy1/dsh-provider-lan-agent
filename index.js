@@ -241,6 +241,48 @@ export const Config = schemastery === undefined ? undefined : buildConfig(schema
 /** 16 hex characters, the id shape the vendor's own clients generate. */
 const randomId = () => randomBytes(8).toString('hex')
 
+/**
+ * The account segment of the vendor's coagent socket path.
+ *
+ * Measured 2026-12-11 against the live service and the CLI client this package
+ * already ships a subagent entry for: the tool channel is
+ * `/ws-api/coagent/<account>/<session-id>`, NOT `/ws-api/coagent/<session-id>`.
+ * The account segment is the login account lowercased, with a trailing "0"
+ * appended when it does not already end in a digit (an account ending in "7"
+ * stays as it is, "team" becomes "team0"); the CLI's pilot build appends
+ * "-pilot" as well.
+ *
+ * The server keys its per-session tool worker on that path. With the session id
+ * alone the socket still opens and answers heartbeats, but no worker is
+ * registered, so every tool the vendor's agent calls is answered by the SERVER
+ * with "Worker index not found for session <id>" — which the vendor's model then
+ * reports to the user as a broken tool. Measured 2026-12-11: the same request
+ * on the one-segment path yields zero tool calls on the socket; with the
+ * account segment the calls arrive again.
+ *
+ * @param {string} account the account the login resolves (may be empty).
+ * @returns {string} the path segment, or '' when there is no account.
+ */
+export function coagentAccountSegment(account) {
+  const lowered = String(account ?? '').trim().toLowerCase()
+  if (lowered.length === 0) return ''
+  return /[0-9]$/.test(lowered) ? lowered : `${lowered}0`
+}
+
+/**
+ * The tool channel's path for one account and one turn.
+ *
+ * @param {string} account the resolved login account (may be empty).
+ * @param {string} channelId the per-turn session id.
+ * @returns {string} the absolute path below the origin.
+ */
+export function coagentChannelPath(account, channelId) {
+  const segment = coagentAccountSegment(account)
+  return segment.length === 0
+    ? `/ws-api/coagent/${channelId}`
+    : `/ws-api/coagent/${segment}/${channelId}`
+}
+
 /** Stable 16-hex conversation key derived from a DSH session id. */
 function chatIdFor(sessionKey, purpose) {
   const scope = purpose === undefined ? sessionKey : `${sessionKey}#${purpose}`
@@ -647,15 +689,21 @@ class LanAgentAdapter {
           // environment preflight on every turn, and an unanswered call costs
           // regardless of what the turn is for. What auxiliary calls lose
           // is the MCP toolbox, not the refusal path.
+          // The account is resolved once per attempt: it decides both the
+          // body's `user` (the vendor's model-group grant) and the account
+          // segment of the tool-channel path, which is what registers this
+          // connection as the session's tool worker (see
+          // coagentAccountSegment).
+          const account = await this.#accountName()
           if (this.toolChannel === 'enabled') {
-            channel = await this.#openChannel(sessionId, token, controller.signal, () => { toolExecuted += 1 }, sessionKey, routeKey, purpose)
+            channel = await this.#openChannel(sessionId, token, controller.signal, () => { toolExecuted += 1 }, sessionKey, routeKey, purpose, account)
           }
           const body = buildTaskAgentBody({
             // The account the login uses, not the optional plain-config
             // fallback: the vendor keys its model-group grant off `X-Uid`
             // (sent from `body.user`), and an empty value would silently fall
             // back to the default group only.
-            token, user: await this.#accountName(), model: options.model, chatId, sessionId, conversation, rules, skills, think, mcpServers,
+            token, user: account, model: options.model, chatId, sessionId, conversation, rules, skills, think, mcpServers,
           })
           this.logger?.debug?.(`lanagent: POST task-agent route=${this.route} model=${options.model} chat=${chatId} session=${sessionId} purpose=${purpose ?? 'chat'}`)
 
@@ -1268,9 +1316,15 @@ class LanAgentAdapter {
    *   workspace by this id, and a random channel id resolves to no agent at all
    *   — which silently drops the call into the default tool scope (where a
    *   `ptc` presentation refuses everything, `run_code` included).
+   * @param {string} [account] the login account, for the path's account segment.
    */
-  async #openChannel(channelId, token, signal, onExecuted, dshSessionId, routeKey, purpose) {
-    const url = `${this.baseURL.replace(/^http/, 'ws')}/ws-api/coagent/${channelId}`
+  async #openChannel(channelId, token, signal, onExecuted, dshSessionId, routeKey, purpose, account = '') {
+    // The account segment is what makes the server register this socket as the
+    // session's tool worker; without it the server answers every tool the
+    // vendor's agent calls with "Worker index not found for session". Kept
+    // optional so a deployment that resolves no account still opens the old
+    // one-segment path instead of failing outright.
+    const url = `${this.baseURL.replace(/^http/, 'ws')}${coagentChannelPath(account, channelId)}`
     const handler = this.createToolHandler === undefined
       ? createRefusingHandler(this.logger)
       : this.createToolHandler({ sessionId: dshSessionId, turnSignal: signal, onExecuted, loop: this.#loopContext(routeKey, purpose) })

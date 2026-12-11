@@ -11,12 +11,19 @@ troubleshooting, limitations, packaging, and the optional CLI delegation.
 ## One turn, two channels
 
 ```
-HTTP  POST /chatbot/v3/task-agent      → answer stream (cumulative snapshots)
-WS    /ws-api/coagent/<session-id>     → tool calls, answered by this plugin
+HTTP  POST /chatbot/v3/task-agent          → answer stream (cumulative snapshots)
+WS    /ws-api/coagent/<account>/<session> → tool calls, answered by this plugin
 ```
 
 - The HTTP body carries only `user` / `assistant` messages; the system prompt
   travels through `rules`, skill metadata through `skills`.
+- The socket path is `<account>/<session>`, where the account segment is the
+  login account lowercased with a trailing `0` appended when it does not end in a
+  digit (`src/index.js`, `coagentAccountSegment`). That segment is what makes the
+  server register the connection as the session's tool worker; with the session
+  id alone the socket still opens and answers heartbeats, but every tool the
+  server's agent calls is answered server-side with "Worker index not found for
+  session <id>" (measured 2026-12-11).
 - The server agent asks the client to run a tool over the WebSocket and waits for
   the answer. The budget is the tool's own `timeout`, not a fixed 30 seconds.
 - The stream is a sequence of cumulative block snapshots, so the decoder

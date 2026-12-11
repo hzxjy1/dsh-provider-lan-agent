@@ -34,7 +34,7 @@ import {
 import { LanAgentAuth, configValue } from '../src/auth.js'
 import { LanAgentCatalog, FALLBACK_GROUP_IDS } from '../src/catalog.js'
 import { createRefusingHandler } from '../src/ws.js'
-import { apply, LanAgentAdapter } from '../index.js'
+import { apply, coagentAccountSegment, coagentChannelPath, LanAgentAdapter } from '../index.js'
 
 /* ── framing ─────────────────────────────────────────────────────────────── */
 
@@ -1488,4 +1488,22 @@ test('the bridge note tells the vendor to load skills through the toolbox', () =
   assert.match(note.content, /不要用 shell 去磁盘里寻找技能文件/)
   assert.match(note.content, /server_name="my_toolbox"/)
   assert.match(note.content, /ask_user_question/)
+})
+
+/* ── tool channel path ──────────────────────────────────────────────────── */
+
+test('the tool channel path carries the account segment the server keys workers by', () => {
+  // The server registers a session's tool worker under `<account>/<session>`.
+  // With the session id alone the socket opens and answers heartbeats, but no
+  // worker is registered, so every tool call is answered by the SERVER with
+  // "Worker index not found for session <id>" (measured 2026-12-11).
+  assert.equal(coagentChannelPath('a1b2c3', 'deadbeefdeadbeef'), '/ws-api/coagent/a1b2c3/deadbeefdeadbeef')
+  // The segment is the account lowercased, with a trailing "0" appended when it
+  // does not already end in a digit — the vendor CLI's own rule.
+  assert.equal(coagentAccountSegment('Team'), 'team0')
+  assert.equal(coagentAccountSegment('uid42'), 'uid42')
+  assert.equal(coagentAccountSegment('  '), '')
+  // A deployment that resolves no account keeps the previous one-segment path
+  // instead of opening a socket the server cannot attribute.
+  assert.equal(coagentChannelPath('', 'deadbeefdeadbeef'), '/ws-api/coagent/deadbeefdeadbeef')
 })
