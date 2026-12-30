@@ -165,6 +165,64 @@ export function completeToolboxSchemas({ schemas, whitelist, get }) {
   return [...byName.values()]
 }
 
+/** Normalize one registry definition into the schema shape the toolbox consumes. */
+function definitionToSchema(definition) {
+  if (definition === null || typeof definition !== 'object') return undefined
+  return {
+    name: definition.name,
+    description: typeof definition.description === 'string' ? definition.description : '',
+    parameters: definition.parameters ?? definition.inputSchema ?? definition.schema ?? { type: 'object', properties: {} },
+  }
+}
+
+/**
+ * List the tool schemas a scope can use, across the DSH registry generations
+ * this plugin supports.
+ *
+ * DSH 0.2.x exposes `tools.schemas(scope)`; DSH 0.3 removed it in favour of the
+ * root registry's `getAll(scope)`. Under a PTC root `getAll` deliberately lists
+ * only the `run_code` entry, so the selected root's program bindings are read
+ * when the root exposes them; otherwise the vendor simply receives no extra
+ * MCP tools instead of an empty tool list failing the whole bridge.
+ *
+ * @param {object} tools `ctx.tools`.
+ * @param {object|undefined} agent the viewing Agent.
+ * @param {{logger?: {debug?: Function}}} [options]
+ * @returns {object[]}
+ */
+export function listToolSchemas(tools, agent, { logger } = {}) {
+  if (tools === null || tools === undefined || typeof tools !== 'object') return []
+  if (typeof tools.getAll === 'function') {
+    let definitions = []
+    try {
+      definitions = [...(tools.getAll(agent) ?? [])]
+    } catch (error) {
+      logger?.debug?.(`lanagent: could not list tools for the toolbox: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (definitions.length === 0 || definitions.every((definition) => definition?.name === 'run_code')) {
+      try {
+        // Private on ToolsService, public on PtcToolRegistry: this is the only
+        // way to see the tools a PTC root binds into programs (the guide
+        // documents that no public method lists them).
+        const root = typeof tools.selectRoot === 'function' ? tools.selectRoot(agent) : undefined
+        const bindings = typeof root?.bindings === 'function' ? root.bindings(agent) : undefined
+        if (Array.isArray(bindings) && bindings.length > 0) definitions = [...bindings]
+      } catch (error) {
+        logger?.debug?.(`lanagent: could not read PTC program bindings: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    return definitions.map(definitionToSchema).filter((schema) => schema !== undefined)
+  }
+  if (typeof tools.schemas === 'function') {
+    try {
+      return tools.schemas(agent) ?? []
+    } catch (error) {
+      logger?.debug?.(`lanagent: could not list schemas for the toolbox: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  return []
+}
+
 /**
  * Enumerate every MCP-backed tool the registry currently knows.
  *
@@ -199,6 +257,16 @@ export function collectMcpToolSchemas({ tools, agent, deny = [], logger } = {}) 
   }
 
   const byName = new Map()
+  if (typeof tools.getAll === 'function') {
+    for (const schema of listToolSchemas(tools, agent, { logger })) {
+      if (wanted(schema?.name)) byName.set(schema.name, schema)
+    }
+    const list = [...byName.values()]
+    logger?.debug?.(list.length === 0
+      ? 'lanagent: no MCP tools discovered for the toolbox'
+      : `lanagent: auto-discovered ${list.length} MCP tool(s): ${list.map((schema) => schema.name).join(', ')}`)
+    return list
+  }
   try {
     for (const schema of typeof tools.schemas === 'function' ? tools.schemas(agent) ?? [] : []) {
       if (wanted(schema?.name)) byName.set(schema.name, schema)

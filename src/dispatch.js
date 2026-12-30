@@ -20,9 +20,12 @@
  *
  * Both routes yield the tool's canonical JSON value, so everything downstream
  * (result shaping in `src/tools.js`) is unchanged. The only difference is where
- * that value lives: a direct call publishes it as `result.value`, while
- * `run_code` publishes `{ logs, result, sandbox }` and the program's `return`
- * lands in `result.value.result`.
+ * that value lives: a direct call publishes it as `result.value`; a program
+ * call publishes it through the run_code output. DSH 0.2.x exposes a program's
+ * `return` value as `value.result`; DSH 0.3 uses the scoped REPL, where a
+ * top-level `return` is rejected and completion values are discarded, so the
+ * generated program emits its envelope with `console.log` and the bridge reads
+ * it back from `value.logs`.
  *
  * @module src/dispatch
  */
@@ -42,6 +45,10 @@ export const RUN_CODE = 'run_code'
 
 /** Error code the registry uses for a tool that cannot be called this way. */
 const UNKNOWN_TOOL = 'UNKNOWN_TOOL'
+
+/** Markers the generated DSH 0.3 program prints around its JSON envelope. */
+export const PROGRAM_RESULT_OPEN = '<<<LANAGENT-TOOL-RESULT>>>'
+export const PROGRAM_RESULT_CLOSE = '<<<LANAGENT-TOOL-END>>>'
 
 /**
  * Whether a result is the registry's "this call is not allowed directly"
@@ -67,9 +74,25 @@ export function isDirectDispatchRefusal(result) {
  *
  * @param {string} name DSH tool name.
  * @param {unknown} args losslessly JSON-serializable arguments.
+ * @param {object} [options]
+ * @param {'return'|'console'} [options.emit] `return` for the function-body
+ *   program format used by DSH 0.2.x; `console` for the scoped REPL / discarded
+ *   completion shape used by DSH 0.3.
  * @returns {string}
  */
-export function programFor(name, args) {
+export function programFor(name, args, { emit = 'return' } = {}) {
+  if (emit === 'console') {
+    return [
+      '{',
+      '  try {',
+      `    const result = await tools[${JSON.stringify(name)}](${JSON.stringify(args)})`,
+      `    console.log(${JSON.stringify(PROGRAM_RESULT_OPEN)} + JSON.stringify({ ok: true, value: result }) + ${JSON.stringify(PROGRAM_RESULT_CLOSE)})`,
+      '  } catch (error) {',
+      `    console.log(${JSON.stringify(PROGRAM_RESULT_OPEN)} + JSON.stringify({ ok: false, message: String(error?.message ?? error), toolName: String(error?.toolName ?? '') }) + ${JSON.stringify(PROGRAM_RESULT_CLOSE)})`,
+      '  }',
+      '}',
+    ].join('\n')
+  }
   return [
     'try {',
     `  return { ok: true, value: await tools[${JSON.stringify(name)}](${JSON.stringify(args)}) }`,
@@ -77,6 +100,62 @@ export function programFor(name, args) {
     "  return { ok: false, message: String(error?.message ?? error), toolName: String(error?.toolName ?? '') }",
     '}',
   ].join('\n')
+}
+
+/** Read the envelope a scoped-REPL program wrote to captured logs. */
+function outcomeFromLogs(logs) {
+  const text = Array.isArray(logs) ? logs.join('') : ''
+  const start = text.indexOf(PROGRAM_RESULT_OPEN)
+  if (start === -1) return undefined
+  const end = text.indexOf(PROGRAM_RESULT_CLOSE, start + PROGRAM_RESULT_OPEN.length)
+  if (end === -1) return undefined
+  try {
+    return JSON.parse(text.slice(start + PROGRAM_RESULT_OPEN.length, end))
+  } catch {
+    return undefined
+  }
+}
+
+/** Run one tool call through either the batch (0.2.2+) or single-call (0.2.1) API. */
+function createExecutor(tools, agent) {
+  const agentField = agent === undefined ? {} : { agent }
+  // 0.2.2 exposed `definitions()` and changed execute() to a batch; 0.3 replaced
+  // those with the root-registry `getAll()`. 0.2.1's execute() is still a single
+  // execution. Detect the shape rather than guessing from the DSH version.
+  const batch = typeof tools.getAll === 'function' || typeof tools.definitions === 'function'
+  return async (callId, name, args, signal) => {
+    if (!batch) {
+      return await tools.execute({
+        callId,
+        name,
+        arguments: args,
+        signal,
+        ...agentField,
+      })
+    }
+    const batchResult = await tools.execute({
+      calls: [{
+        type: 'tool-call',
+        id: callId,
+        name,
+        arguments: JSON.stringify(args ?? {}),
+      }],
+      signal,
+      ...agentField,
+    })
+    const result = batchResult?.results?.[0]?.result
+    if (result === undefined) {
+      return {
+        isError: true,
+        error: {
+          message: `tool ${name} produced no result`,
+          info: { name, code: 'TOOL_RESULT_MISSING' },
+        },
+        content: [],
+      }
+    }
+    return result
+  }
 }
 
 /**
@@ -98,15 +177,10 @@ export function programFor(name, args) {
  * @returns {(name: string, args: unknown, context: {signal: AbortSignal, callId: string}) => Promise<object>}
  */
 export function createToolDispatcher({ tools, agent, mode = DispatchMode.auto, routes = new Map(), sessionKey = '', logger, programTimeoutMs }) {
-  const agentField = agent === undefined ? {} : { agent }
+  const executeTool = createExecutor(tools, agent)
+  const programEmit = typeof tools.getAll === 'function' ? 'console' : 'return'
 
-  const callDirect = async (name, args, context) => await tools.execute({
-    callId: context.callId,
-    name,
-    arguments: args,
-    signal: context.signal,
-    ...agentField,
-  })
+  const callDirect = async (name, args, context) => await executeTool(context.callId, name, args, context.signal)
 
   const callThroughProgram = async (name, args, context) => {
     // DSH clamps this to its own ceiling (600000 by default); asking for the
@@ -114,19 +188,15 @@ export function createToolDispatcher({ tools, agent, mode = DispatchMode.auto, r
     const timeoutMs = Number.isFinite(programTimeoutMs) && programTimeoutMs > 0
       ? Math.round(programTimeoutMs)
       : undefined
-    const outer = await tools.execute({
-      callId: context.callId,
-      name: RUN_CODE,
-      arguments: {
-        code: programFor(name, args),
+    const outer = await executeTool(context.callId, RUN_CODE, {
+        code: programFor(name, args, { emit: programEmit }),
         description: `lanagent 委派的 ${name} 调用`,
         ...timeoutMs === undefined ? {} : { timeoutMs },
-      },
-      signal: context.signal,
-      ...agentField,
-    })
+      }, context.signal)
     if (outer?.isError === true) return outer
-    const outcome = outer?.value?.result
+    const outcome = programEmit === 'console'
+      ? outcomeFromLogs(outer?.value?.logs)
+      : outer?.value?.result
     if (outcome === null || typeof outcome !== 'object' || typeof outcome.ok !== 'boolean') {
       // The program printed instead of returning, or the transport changed
       // shape. Pass the rendered content through rather than inventing a value.

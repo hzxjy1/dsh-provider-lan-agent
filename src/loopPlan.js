@@ -37,10 +37,12 @@ export const PLAN_TOOL_NAMES = Object.freeze({
  * Markers the generated `run_code` program wraps its payload in.
  *
  * A PTC session only lets the model call `run_code`, so a loop-routed call is
- * handed over as a generated program. The program returns structured values as
+ * handed over as a generated program. The program emits structured values as
  * JSON, and the loop hands back *rendered* text — this sentinel survives any
  * envelope or escaping the renderer applies, so the payload can always be found
- * without depending on the rendering format.
+ * without depending on the rendering format. DSH 0.2.x returns the value; DSH
+ * 0.3 discards completion values under the scoped REPL, so its program writes
+ * the same sentinel to captured console output instead.
  */
 export const SENTINEL_OPEN = '<<<LANAGENT-RESULT>>>'
 export const SENTINEL_CLOSE = '<<<LANAGENT-END>>>'
@@ -59,7 +61,7 @@ const NO_TOOLS_RE = /unknown tool|UNKNOWN_TOOL|not (?:a )?(?:known|visible|avail
  * as a *successful* command output, and the agent then retried the same command
  * four times). Relying on the flag alone is what made that loop possible.
  */
-const REFUSAL_PHRASE_RE = /only\s+`?run_code`?\s+is\s+callable|from inside a\s+`?run_code`?\s+program/i
+const REFUSAL_PHRASE_RE = /only\s+`?run_code`?\s+is\s+callable|from inside a\s+`?run_code`?\s+program|tools you can call directly/i
 
 /**
  * Does this loop result mean the presentation refused the tool name?
@@ -152,9 +154,11 @@ export const PTC_PROGRAM_MAX_MS = 600_000
  * @param {number} [options.timeoutMs] the parked call's budget, forwarded to the
  *   program so DSH's 120s default cannot preempt it. Clamped to
  *   {@link PTC_PROGRAM_MAX_MS}, which is all DSH will honour.
+ * @param {'return'|'console'} [options.emit] how the program returns the
+ *   sentinel: the legacy `return` value or DSH 0.3 captured `console.log`.
  * @returns {object} a plain plan value with `style` and `transportCalls`.
  */
-export function withStyle(plan, style, { runCode = PLAN_TOOL_NAMES.runCode, timeoutMs } = {}) {
+export function withStyle(plan, style, { runCode = PLAN_TOOL_NAMES.runCode, timeoutMs, emit = 'return' } = {}) {
   // `run_code` is directly callable in a PTC presentation; wrapping it in
   // another `run_code` program would nest the transport inside itself.
   if (style !== 'run_code' || plan.calls.some((call) => call.dshTool === runCode)) {
@@ -171,7 +175,7 @@ export function withStyle(plan, style, { runCode = PLAN_TOOL_NAMES.runCode, time
       dshTool: runCode,
       arguments: {
         description: `lanagent 委派: ${plan.vendor}`,
-        code: programFor(plan.calls),
+        code: programFor(plan.calls, { emit }),
         ...programMs === undefined ? {} : { timeoutMs: programMs },
       },
     }],
@@ -187,9 +191,27 @@ export function withStyle(plan, style, { runCode = PLAN_TOOL_NAMES.runCode, time
  * so the agent's model reads the failing tool's own message.
  *
  * @param {readonly {dshTool: string, arguments: object}[]} calls
+ * @param {object} [options]
+ * @param {'return'|'console'} [options.emit]
  * @returns {string}
  */
-export function programFor(calls) {
+export function programFor(calls, { emit = 'return' } = {}) {
+  if (emit === 'console') {
+    const body = calls.map((call) => [
+      '  try {',
+      `    results.push({ ok: true, value: await tools[${JSON.stringify(call.dshTool)}](${JSON.stringify(call.arguments)}) })`,
+      '  } catch (error) {',
+      '    results.push({ ok: false, error: String(error?.message ?? error) })',
+      '  }',
+    ].join('\n'))
+    return [
+      '{',
+      '  const results = []',
+      ...body,
+      `  console.log(${JSON.stringify(SENTINEL_OPEN)} + JSON.stringify(results) + ${JSON.stringify(SENTINEL_CLOSE)})`,
+      '}',
+    ].join('\n')
+  }
   const body = calls.map((call) => [
     'try {',
     `  results.push({ ok: true, value: await tools[${JSON.stringify(call.dshTool)}](${JSON.stringify(call.arguments)}) })`,

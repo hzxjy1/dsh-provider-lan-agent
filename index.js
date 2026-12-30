@@ -58,7 +58,7 @@ import { createLoopRoute, drainWithSuspension, extractToolResults, isLoopContinu
 
 /** Backoff between retries of a fresh POST rejected with "-200 上一个任务仍在执行中". */
 const VENDOR_BUSY_RETRY_MS = 3000
-import { DEFAULT_TOOLBOX_NAME, DEFAULT_WHITELIST, buildToolboxServers, collectMcpToolSchemas, completeToolboxSchemas } from './src/toolbox.js'
+import { DEFAULT_TOOLBOX_NAME, DEFAULT_WHITELIST, buildToolboxServers, collectMcpToolSchemas, completeToolboxSchemas, listToolSchemas } from './src/toolbox.js'
 import { createToolBridge } from './src/vendor/bridge.js'
 import { createDocumentReader } from './src/vendor/documents.js'
 import { interpret, render } from './src/vendor/registry.js'
@@ -1676,7 +1676,7 @@ export function apply(ctx, config) {
   const collectToolbox = async (sessionId) => {
     if (mcpToolboxMode !== 'enabled') return {}
     const tools = lookup('tools').service
-    if (tools === undefined || typeof tools.schemas !== 'function') return {}
+    if (tools === undefined || (typeof tools.schemas !== 'function' && typeof tools.getAll !== 'function')) return {}
     const { agent } = resolveTurnContext(sessionId)
     try {
       // The scope's visible list can omit tools registered in nested scopes
@@ -1687,7 +1687,7 @@ export function apply(ctx, config) {
         ? mcpToolWhitelist.map(String)
         : [...DEFAULT_WHITELIST]
       const schemas = completeToolboxSchemas({
-        schemas: tools.schemas(agent),
+        schemas: listToolSchemas(tools, agent, { logger }),
         whitelist: configuredWhitelist,
         get: (name) => tools.get?.(name, agent) ?? tools.get?.(name),
       })
@@ -1766,6 +1766,10 @@ export function apply(ctx, config) {
     // with `agents.requireInitiator()`; the same carrier is available to us
     // because this turn runs inside the loop's driver chain.
     const { agent, cwd } = resolveTurnContext(sessionId)
+    // DSH 0.3 discards run_code completion values and rejects top-level return
+    // under the scoped REPL, so a generated program emits its sentinel through
+    // console logs there; 0.2.x still reads the returned value.
+    const programEmit = typeof tools?.getAll === 'function' ? 'console' : 'return'
     // A `ptc` session refuses every direct call except run_code, so the
     // dispatcher decides the route per call (design notes §15).
     const dispatch = createToolDispatcher({
@@ -1978,7 +1982,7 @@ export function apply(ctx, config) {
               // this call inside `run_code`, whose default 120s program deadline
               // would otherwise kill any call longer than two minutes — including
               // a question for a human — long before the parked budget matters.
-              const planned = withStyle(seamPlan, loop.styleFor(), { timeoutMs: budgetMs })
+              const planned = withStyle(seamPlan, loop.styleFor(), { timeoutMs: budgetMs, emit: programEmit })
               loop.route.park(loop.sessionKey, {
                 baseCallId: callId,
                 plan: planned,
